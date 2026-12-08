@@ -1,2 +1,24 @@
+# Python
 __pycache__/
 *.py[cod]
+.venv/
+venv/
+
+# Testing and linting
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Local configuration
+.env
+.env.local
+
+# IDE
+.vscode/
+.idea/
