@@ -43,13 +43,9 @@ def plugin(monkeypatch):
     settings.update(module.OPTIONS)
     monkeypatch.setattr(module, "detect_sound_system", Mock(return_value=None))
     monkeypatch.setattr(module, "play_notification_sound", Mock())
-    # Any accidental real process invocation must fail inside the test.
-    monkeypatch.setattr(module.subprocess, "run", Mock(
-        side_effect=AssertionError("Unexpected subprocess.run")
-    ))
-    monkeypatch.setattr(module.subprocess, "Popen", Mock(
-        side_effect=AssertionError("Unexpected subprocess.Popen")
-    ))
+    api.WEECHAT_HOOK_PROCESS_RUNNING = -1
+    api.WEECHAT_HOOK_PROCESS_ERROR = -2
+    monkeypatch.setattr(module, "find_program", Mock(return_value=None))
     original_send = module.send_notification
     monkeypatch.setattr(module, "send_notification", Mock())
     module.init_plugin()
@@ -106,7 +102,7 @@ def test_privmsg_classification_and_complete_body(
         plugin, "PRIVMSG", f"{target} :{message}", tags=tags,
         parameters=[target, message] if modern else None,
     )
-    urgency = "critical" if target == "MyNick" else "normal"
+    urgency = "normal"
     plugin.module.send_notification.assert_called_once_with(
         title, f"Friend: {message}", urgency,
     )
@@ -130,7 +126,7 @@ def test_server_specific_nicks_and_channel_types(plugin):
     plugin.module.send_notification.reset_mock()
     emit(plugin, "PRIVMSG", "OtherNick :hello", server="beta")
     plugin.module.send_notification.assert_called_once_with(
-        "💬 Mensaje privado", "Friend: hello", "critical",
+        "💬 Mensaje privado", "Friend: hello", "normal",
     )
     plugin.module.send_notification.reset_mock()
     emit(plugin, "PRIVMSG", "#room :OtherNick", server="alpha")
@@ -242,7 +238,7 @@ def test_notification_delivery_has_no_undefined_variables(plugin, debug):
 
 
 def test_delivery_fallback_runs_once(plugin):
-    plugin.module.subprocess.run.side_effect = FileNotFoundError("notify-send")
+    plugin.module.find_program.return_value = None
     plugin.original_send("Test", "body")
     plugin.api.prnt.assert_called_once_with("", "🔔 Test: body")
     plugin.module.play_notification_sound.assert_called_once_with()

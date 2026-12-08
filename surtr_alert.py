@@ -10,7 +10,8 @@
 #
 
 import weechat
-import subprocess
+import shlex
+import shutil
 import os
 import re
 import time
@@ -34,6 +35,7 @@ OPTIONS = {
     "notify.notice": "on",
     "notify.join": "on",
     "notify.quit": "off",
+    "notification.timeout": "5000",  # Desktop expiration in milliseconds
     
     # Métodos
     "method.primary": "notify-send",  # terminal, notify-send, zenity, log
@@ -61,6 +63,13 @@ ignore_nicks = set()
 monitored_channels = set()
 my_nick = ""
 debug = False
+
+# Cache both available and missing executables until the script is reloaded.
+program_cache = {}
+pending_processes = {}
+process_sequence = 0
+PROCESS_TIMEOUT = 2000
+SOUND_TIMEOUT = 30000
 
 # ------------------------------------------------------------
 # FUNCIONES DE UTILIDAD
@@ -92,163 +101,226 @@ def get_current_nick(server=""):
         my_nick = nick
     return nick
 
+def find_program(name):
+    """Resolve an executable without spawning a process; cache misses too."""
+    if name not in program_cache:
+        program_cache[name] = shutil.which(os.path.expanduser(name))
+    return program_cache[name]
+
+
 def detect_sound_system():
-    """Detecta qué sistema de sonido está disponible."""
-    # Probar PulseAudio
-    try:
-        subprocess.run(["paplay", "--version"], capture_output=True, timeout=1)
-        return "paplay"
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
-    
-    # Probar aplay (ALSA)
-    try:
-        subprocess.run(["aplay", "--version"], capture_output=True, timeout=1)
-        return "aplay"
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
-    
-    # Probar canberra (sistema de sonido XDG)
-    try:
-        subprocess.run(["canberra-gtk-play", "--version"], capture_output=True, timeout=1)
-        return "canberra"
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
-    
+    """Select an installed audio player without executing detection commands."""
+    for program in ("paplay", "aplay", "canberra-gtk-play"):
+        if find_program(program):
+            return program
     return None
 
+
 def get_sound_command():
-    """Devuelve el comando de sonido apropiado."""
+    """Return an argument list; custom commands never receive shell expansion."""
     sound_cmd = get_config("sound.cmd", "")
     if sound_cmd:
-        return sound_cmd
+        try:
+            arguments = shlex.split(sound_cmd)
+        except ValueError:
+            debug_log("Invalid sound.cmd quoting")
+            return []
+        # Direct shell invocations are not supported either.
+        shells = {"sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh"}
+        if not arguments or Path(arguments[0]).name in shells:
+            debug_log("sound.cmd must name an audio executable")
+            return []
+        return arguments
 
-    # Sonido personalizado opcional
     sound_file = get_config("sound.file", "").strip()
     if sound_file:
-        sound_file = os.path.expanduser(sound_file)
-        if os.path.exists(sound_file):
-            if subprocess.run(
-                ["which", "ffplay"],
-                capture_output=True
-            ).returncode == 0:
-                return (
-                    f'ffplay -nodisp -autoexit '
-                    f'-loglevel quiet "{sound_file}"'
-                )
-
-            if subprocess.run(
-                ["which", "paplay"],
-                capture_output=True
-            ).returncode == 0:
-                return f'paplay "{sound_file}"'
+        sound_file = os.path.abspath(os.path.expanduser(sound_file))
+        if os.path.isfile(sound_file):
+            if find_program("ffplay"):
+                return ["ffplay", "-nodisp", "-autoexit", "-loglevel",
+                        "quiet", sound_file]
+            if find_program("paplay"):
+                return ["paplay", sound_file]
         else:
-            debug_log(f"Archivo de sonido no encontrado: {sound_file}")
+            debug_log("Custom sound file not found")
 
-    # Auto-detectar
     system = detect_sound_system()
-    
     if system == "paplay":
         sound_file = "/usr/share/sounds/freedesktop/stereo/message.oga"
-        if os.path.exists(sound_file):
-            return f"paplay {sound_file}"
-        # Fallback a un sonido genérico
-        return "paplay /usr/share/sounds/freedesktop/stereo/complete.oga"
-    
-    elif system == "aplay":
+        if not os.path.isfile(sound_file):
+            sound_file = "/usr/share/sounds/freedesktop/stereo/complete.oga"
+        return [system, sound_file]
+    if system == "aplay":
         sound_file = "/usr/share/sounds/alsa/Noise.wav"
-        if os.path.exists(sound_file):
-            return f"aplay {sound_file}"
-        return "aplay /dev/null 2>/dev/null || true"
-    
-    elif system == "canberra":
-        return "canberra-gtk-play -i message -d weechat"
-    
-    return ""
+        return [system, sound_file if os.path.isfile(sound_file) else "/dev/null"]
+    if system == "canberra-gtk-play":
+        return [system, "-i", "message", "-d", "weechat"]
+    return []
 
-# ------------------------------------------------------------
-# NOTIFICACIONES
-# ------------------------------------------------------------
+
+def notification_timeout():
+    """Accept positive decimal milliseconds up to one day; otherwise use 5000."""
+    value = get_config("notification.timeout", "5000").strip()
+    if re.fullmatch(r"[0-9]{1,8}", value):
+        duration = int(value)
+        if 1 <= duration <= 86400000:
+            return duration
+    debug_log("Invalid notification.timeout; using 5000 ms")
+    return 5000
+
+
+def start_process(arguments, timeout, completion, log_entry=None):
+    """Start one native async job and retain state until its final callback."""
+    global process_sequence
+    process_sequence += 1
+    token = str(process_sequence)
+    pending_processes[token] = {
+        "completion": completion, "log_entry": log_entry, "output": "",
+    }
+    try:
+        if log_entry is not None:
+            hook = weechat.hook_process(
+                "func:write_notification_log", timeout, "process_cb", token
+            )
+        else:
+            program = find_program(arguments[0])
+            if not program:
+                raise FileNotFoundError
+            options = {
+                f"arg{index}": value
+                for index, value in enumerate(arguments[1:], start=1)
+            }
+            # Without argN, WeeChat splits command; quote a path with spaces.
+            command = program if options else shlex.quote(program)
+            hook = weechat.hook_process_hashtable(
+                command, options, timeout, "process_cb", token
+            )
+        if not hook:
+            raise RuntimeError("Process hook unavailable")
+    except Exception:
+        job = pending_processes.pop(token, None)
+        if job is not None:
+            job["completion"](weechat.WEECHAT_HOOK_PROCESS_ERROR, "")
+
+
+def process_cb(data, command, return_code, out, err):
+    """Ignore partial results and consume each final result exactly once."""
+    job = pending_processes.get(data)
+    if job is None:
+        return weechat.WEECHAT_RC_OK
+    if job["log_entry"] is not None:
+        # The worker returns only a short status, never notification content.
+        if isinstance(out, bytes):
+            out = out.decode("ascii", errors="replace")
+        job["output"] = (job["output"] + out)[:16]
+    if return_code == weechat.WEECHAT_HOOK_PROCESS_RUNNING:
+        return weechat.WEECHAT_RC_OK
+    pending_processes.pop(data)
+    job["completion"](return_code, job["output"])
+    return weechat.WEECHAT_RC_OK
+
+
+def write_notification_log(data):
+    """Run file I/O in WeeChat's child process, returning a status string."""
+    try:
+        title, message = pending_processes[data]["log_entry"]
+        log_dir = Path.home() / ".weechat" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with (log_dir / "surtr_alert.log").open("a", encoding="utf-8") as stream:
+            timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            stream.write(f"{timestamp} [{title}] {message}\n")
+        return "ok"
+    except Exception:
+        return "error"
+
+
+def sound_finished(return_code, output):
+    """Report audio failures without retrying or exposing process output."""
+    if return_code != 0:
+        debug_log("Sound process failed or timed out")
+
 
 def play_notification_sound():
-    """Reproduce un sonido de notificación."""
-    sound_enabled = get_config("sound.enabled", "on") == "on"
-    if not sound_enabled:
+    """Play configured audio asynchronously, without invoking a shell."""
+    if get_config("sound.enabled", "on") != "on":
         return
-    
-    cmd = get_sound_command()
-    if not cmd:
+    arguments = get_sound_command()
+    if arguments:
+        start_process(arguments, SOUND_TIMEOUT, sound_finished)
+
+
+def finish_notification(state):
+    """Play sound once, even if all configured visual delivery methods fail."""
+    if not state["finished"]:
+        state["finished"] = True
+        play_notification_sound()
+
+
+def delivery_finished(state, method, return_code, output):
+    """Advance to fallback only after a final delivery failure."""
+    if state["finished"]:
         return
-    
-    try:
-        subprocess.Popen(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception as e:
-        debug_log(f"Error al reproducir sonido: {e}")
+    success = return_code == 0
+    if method == "zenity":
+        # Closing the displayed dialog or its configured expiration is normal.
+        success = return_code in (0, 1, 5)
+    elif method == "log":
+        success = success and output == "ok"
+    if success:
+        finish_notification(state)
+    else:
+        debug_log("Notification method failed or timed out")
+        deliver_next(state)
+
+
+def deliver_next(state):
+    """Try each distinct configured method at most once."""
+    if not state["methods"]:
+        finish_notification(state)
+        return
+    method = state["methods"].pop(0)
+    title, message = state["title"], state["message"]
+    completion = lambda code, output: delivery_finished(
+        state, method, code, output
+    )
+    if method == "terminal":
+        try:
+            weechat.prnt("", f"🔔 {title}: {message}")
+        except Exception:
+            completion(weechat.WEECHAT_HOOK_PROCESS_ERROR, "")
+        else:
+            completion(0, "")
+    elif method == "log":
+        start_process([], PROCESS_TIMEOUT, completion, (title, message))
+    elif method == "notify-send":
+        start_process(
+            [method, "-u", state["urgency"], "-t", str(state["duration"]),
+             "-a", "WeeChat", "--", title, message],
+            PROCESS_TIMEOUT, completion,
+        )
+    elif method == "zenity":
+        seconds = (state["duration"] + 999) // 1000
+        start_process(
+            [method, "--info", "--no-markup", f"--title={title}",
+             f"--text={message}", f"--timeout={seconds}"],
+            seconds * 1000 + PROCESS_TIMEOUT, completion,
+        )
+    else:
+        completion(weechat.WEECHAT_HOOK_PROCESS_ERROR, "")
+
 
 def send_notification(title, message, urgency="normal"):
-    """
-    Envía una notificación usando el método configurado.
-    urgency: low, normal, critical
-    """
-    primary = get_config("method.primary", "notify-send")
-    debug_log(
-        f"Enviando notificación: "
-        f"metodo={primary} "
-        f"titulo={title}"
-    )
-    fallback = get_config("method.fallback", "terminal")
-
-    methods = [primary]
-    if primary != fallback:
-        methods.append(fallback)
-    
-    sent = False
-    
-    for method in methods:
-        try:
-            if method == "terminal":
-                weechat.prnt("", f"🔔 {title}: {message}")
-                sent = True
-            
-            elif method == "notify-send":
-                # Verificar que notify-send existe
-                if subprocess.run(["which", "notify-send"], capture_output=True).returncode == 0:
-                    subprocess.run(
-                        ["notify-send", "-u", urgency, "-a", "WeeChat", title, message],
-                        timeout=2,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL
-                    )
-                    sent = True
-            
-            elif method == "zenity":
-                if subprocess.run(["which", "zenity"], capture_output=True).returncode == 0:
-                    subprocess.run(
-                        ["zenity", "--info", "--title", title, "--text", message],
-                        timeout=2,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL
-                    )
-                    sent = True
-            
-            elif method == "log":
-                # Escribir en un archivo de log
-                log_dir = Path.home() / ".weechat" / "logs"
-                log_dir.mkdir(exist_ok=True)
-                log_file = log_dir / "surtr_alert.log"
-                with open(log_file, "a") as f:
-                    f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{title}] {message}\n")
-                sent = True
-        
-        except Exception as e:
-            debug_log(f"Error con método {method}: {e}")
-            continue
-        
-        if sent:
-            break
-        debug_log("Reproduciendo sonido")
-    # Reproducir sonido después de la notificación
-    play_notification_sound()
+    """Deliver asynchronously with one fallback and one sound per event."""
+    methods = list(dict.fromkeys([
+        get_config("method.primary", "notify-send"),
+        get_config("method.fallback", "terminal"),
+    ]))
+    state = {
+        "title": title, "message": message, "methods": methods,
+        "urgency": urgency if urgency in ("low", "normal", "critical") else "normal",
+        "duration": notification_timeout(), "finished": False,
+    }
+    deliver_next(state)
 
 # ------------------------------------------------------------
 # DETECCIÓN DE MENCIONES
@@ -342,14 +414,14 @@ def on_privmsg(data, signal, msg):
                     or not is_mention(message, server)):
                 return weechat.WEECHAT_RC_OK
             title = f"📢 Mención en {target}"
-            urgency = "critical" if "@" in message else "normal"
+            urgency = "normal"
         else:
             # Only messages addressed to this server's nick are private.
             if (not nick or target.lower() != nick.lower()
                     or get_config("notify.pv", "on") != "on"):
                 return weechat.WEECHAT_RC_OK
             title = "💬 Mensaje privado"
-            urgency = "critical"
+            urgency = "normal"
 
         send_notification(
             title,
@@ -578,7 +650,7 @@ def cmd_alert(data, buffer, args):
         send_notification(
             "🧪 SURTR TEST",
             "La notificación funciona correctamente",
-            "critical"
+            "normal"
         )
         return weechat.WEECHAT_RC_OK
     
