@@ -84,15 +84,13 @@ def debug_log(msg):
     if debug:
         weechat.prnt("", f"🐛 [SurtrAlert] {msg}")
 
-def get_current_nick():
-    """Obtiene el nick actual del servidor."""
+def get_current_nick(server=""):
+    """Return the current nick for the event's server, without a fallback."""
     global my_nick
-    try:
-        # Intentar obtener el nick del servidor actual
-        my_nick = weechat.info_get("irc_nick", "") or "Surtr"
-    except:
-        my_nick = "Surtr"
-    return my_nick
+    nick = weechat.info_get("irc_nick", server) or ""
+    if not server:
+        my_nick = nick
+    return nick
 
 def detect_sound_system():
     """Detecta qué sistema de sonido está disponible."""
@@ -200,11 +198,6 @@ def send_notification(title, message, urgency="normal"):
     )
     fallback = get_config("method.fallback", "terminal")
 
-    debug_log(
-        f"Mención detectada: "
-        f"{sender} en {channel}"
-    )
-    
     methods = [primary]
     if primary != fallback:
         methods.append(fallback)
@@ -261,14 +254,16 @@ def send_notification(title, message, urgency="normal"):
 # DETECCIÓN DE MENCIONES
 # ------------------------------------------------------------
 
-def is_mention(msg):
-    """Detecta si el mensaje menciona a Surtr usando regex."""
-    nick = get_current_nick()
+def is_mention(msg, server=""):
+    """Detect mentions of the current nick on the event's server."""
+    nick = get_current_nick(server)
    
     if not nick:
         return False
     
-    # Patrones comunes para menciones en IRC
+    nick_length = len(nick)
+    nick = re.escape(nick)
+    # Preserve the existing mention patterns, treating nicknames literally.
     patterns = [
         rf'(?i)@{nick}\b',           # @Surtr
         rf'(?i){nick}[:,!]\s*',      # Surtr: o Surtr, o Surtr!
@@ -276,7 +271,7 @@ def is_mention(msg):
     ]
     
     # Para nicks cortos (ej: "S") evitar falsos positivos
-    if len(nick) <= 2:
+    if nick_length <= 2:
         patterns = patterns[:2]  # Solo @nick y nick: / nick,
     
     for pattern in patterns:
@@ -301,167 +296,129 @@ def is_monitored_channel(channel):
 # HOOKS (MANEJADORES DE EVENTOS)
 # ------------------------------------------------------------
 
-def on_public_message(data, signal, msg):
-    """Mensaje público en un canal."""
-    if get_config("notify.mention", "on") != "on":
-        return weechat.WEECHAT_RC_OK
-    
-    try:
-        # Formato: ":nick!user@host PRIVMSG #canal :mensaje"
-        parts = msg.split(" ", 4)
-        if len(parts) < 5:
-            return weechat.WEECHAT_RC_OK
-        
-        if msg.startswith("@"):
-            sender = parts[1][1:].split("!")[0]
-            channel = parts[3]
-            message = parts[4].lstrip(":")
-        else:
-            sender = parts[0][1:].split("!")[0]
-            channel = parts[2]
-            message = parts[3].lstrip(":")
+def parse_event(signal, message, command):
+    """Parse a server-qualified signal using WeeChat's IRC parser."""
+    server, separator, event = signal.partition(",")
+    if not separator or not server or event.lower() != f"irc_in_{command.lower()}":
+        return "", {}
+    parsed = weechat.info_get_hashtable(
+        "irc_message_parse", {"message": message, "server": server}
+    )
+    if not parsed or parsed.get("command") != command or not parsed.get("nick"):
+        return server, {}
+    return server, parsed
 
-        # Solo procesar mensajes de canales
-        if not channel.startswith("#"):
+
+def message_parameters(parsed):
+    """Read target and body, including on WeeChat versions before paramN."""
+    if "param1" in parsed:
+        return parsed["param1"], parsed.get("param2", "")
+    # Only split the parser's arguments, never the raw IRC prefix or tags.
+    parts = parsed.get("arguments", "").split(" ", 1)
+    target = parts[0]
+    body = parts[1].lstrip(" ") if len(parts) > 1 else ""
+    if body.startswith(":"):
+        body = body[1:]
+    return target, body
+
+
+def on_privmsg(data, signal, msg):
+    """Route each PRIVMSG to exactly one notification type."""
+    try:
+        server, parsed = parse_event(signal, msg, "PRIVMSG")
+        if not parsed:
             return weechat.WEECHAT_RC_OK
-        
-        # Verificar filtro de canales
-        if not is_monitored_channel(channel):
+        sender = parsed["nick"]
+        target, message = message_parameters(parsed)
+        nick = get_current_nick(server)
+        if not target or not message or is_ignored(sender):
             return weechat.WEECHAT_RC_OK
-        
-        # Verificar ignorados
-        if is_ignored(sender):
+        if sender.lower() == nick.lower():
             return weechat.WEECHAT_RC_OK
-        
-        # Detectar mención
-        if is_mention(message):
-            # Verificar que no soy yo mismo
-            if sender.lower() == get_current_nick().lower():
+
+        if weechat.info_get("irc_is_channel", f"{server},{target}") == "1":
+            if (get_config("notify.mention", "on") != "on"
+                    or not is_monitored_channel(target)
+                    or not is_mention(message, server)):
                 return weechat.WEECHAT_RC_OK
-            
-            # Resaltar en el mensaje la parte donde aparece el nick
-            # (opcional, podemos mejorar el mensaje)
-            send_notification(
-                f"📢 Mención en {channel}",
-                f"{sender}: {message[:80]}{'...' if len(message) > 80 else ''}",
-                "critical" if "@" in message else "normal"
-            )
-    
-    except Exception as e:
-        debug_log(f"Error en on_public_message: {e}")
-    
-    return weechat.WEECHAT_RC_OK
+            title = f"📢 Mención en {target}"
+            urgency = "critical" if "@" in message else "normal"
+        else:
+            # Only messages addressed to this server's nick are private.
+            if (not nick or target.lower() != nick.lower()
+                    or get_config("notify.pv", "on") != "on"):
+                return weechat.WEECHAT_RC_OK
+            title = "💬 Mensaje privado"
+            urgency = "critical"
 
-def on_private_message(data, signal, msg):
-    """Mensaje privado."""
-    if get_config("notify.pv", "on") != "on":
-        return weechat.WEECHAT_RC_OK
-    
-    try:
-        parts = msg.split(" ", 3)
-
-        if len(parts) < 4:
-            return weechat.WEECHAT_RC_OK
-        
-        target = parts[2]
-
-        if target.startswith("#"):
-            return weechat.WEECHAT_RC_OK
-        
-        sender = parts[0][1:].split("!")[0]
-        message = parts[3].lstrip(":")
-        
-        # Verificar ignorados
-        if is_ignored(sender):
-            return weechat.WEECHAT_RC_OK
-        
         send_notification(
-            "💬 Mensaje privado",
+            title,
             f"{sender}: {message[:80]}{'...' if len(message) > 80 else ''}",
-            "critical"
+            urgency,
         )
-    
-    except Exception as e:
-        debug_log(f"Error en on_private_message: {e}")
-    
+    except Exception:
+        # Parser/API exceptions may contain private message text.
+        debug_log("Unable to process PRIVMSG event")
     return weechat.WEECHAT_RC_OK
+
 
 def on_notice(data, signal, msg):
-    """Notice recibido."""
+    """Notify for a parsed NOTICE, preserving service nick filtering."""
     if get_config("notify.notice", "on") != "on":
         return weechat.WEECHAT_RC_OK
-    
     try:
-        parts = msg.split(" ", 3)
-        if len(parts) < 3:
+        server, parsed = parse_event(signal, msg, "NOTICE")
+        if not parsed or is_ignored(parsed["nick"]):
             return weechat.WEECHAT_RC_OK
-        
-        sender = parts[0][1:].split("!")[0]
-        
-        # Ignorar notices de servicios
-        if is_ignored(sender):
+        target, message = message_parameters(parsed)
+        if not target or not message:
             return weechat.WEECHAT_RC_OK
-        
-        message = parts[3].lstrip(":") if len(parts) > 3 else ""
-        
+        sender = parsed["nick"]
         send_notification(
             "📌 Notice",
             f"{sender}: {message[:80]}{'...' if len(message) > 80 else ''}",
-            "low"
+            "low",
         )
-    
-    except Exception as e:
-        debug_log(f"Error en on_notice: {e}")
-    
+    except Exception:
+        debug_log("Unable to process NOTICE event")
     return weechat.WEECHAT_RC_OK
+
 
 def on_join(data, signal, msg):
-    """Alguien se une a un canal."""
+    """Notify when a friend joins, including IRCv3 extended JOIN events."""
     if get_config("notify.join", "on") != "on":
         return weechat.WEECHAT_RC_OK
-    
     try:
-        parts = msg.split(" ", 2)
-        if len(parts) < 2:
+        server, parsed = parse_event(signal, msg, "JOIN")
+        if not parsed:
             return weechat.WEECHAT_RC_OK
-        
-        sender = parts[0][1:].split("!")[0]
-        
-        # Verificar si es un amigo
-        if sender.lower() in friends:
+        sender = parsed["nick"]
+        channel = parsed.get("channel", "")
+        if sender.lower() in friends and channel:
             send_notification(
                 "👋 Amigo conectado",
-                f"{sender} se ha conectado a {parts[1] if len(parts) > 1 else 'IRC'}",
-                "normal"
+                f"{sender} se ha conectado a {channel}",
+                "normal",
             )
-    
-    except Exception as e:
-        debug_log(f"Error en on_join: {e}")
-    
+    except Exception:
+        debug_log("Unable to process JOIN event")
     return weechat.WEECHAT_RC_OK
 
+
 def on_quit(data, signal, msg):
-    """Alguien se desconecta."""
-    if get_config("notify.quit", "on") != "on":
+    """Notify once per friend QUIT, with or without a quit reason."""
+    if get_config("notify.quit", "off") != "on":
         return weechat.WEECHAT_RC_OK
-    
     try:
-        parts = msg.split(" ", 2)
-        if len(parts) < 2:
-            return weechat.WEECHAT_RC_OK
-        
-        sender = parts[0][1:].split("!")[0]
-        
-        if sender.lower() in friends:
+        server, parsed = parse_event(signal, msg, "QUIT")
+        if parsed and parsed["nick"].lower() in friends:
             send_notification(
                 "👋 Amigo desconectado",
-                f"{sender} se ha ido",
-                "low"
+                f"{parsed['nick']} se ha ido",
+                "low",
             )
-    
-    except Exception as e:
-        debug_log(f"Error en on_quit: {e}")
-    
+    except Exception:
+        debug_log("Unable to process QUIT event")
     return weechat.WEECHAT_RC_OK
 
 # ------------------------------------------------------------
@@ -678,11 +635,10 @@ def init_plugin():
     get_current_nick()
     
     # Registrar hooks
-    weechat.hook_signal("*,irc_in_privmsg", "on_public_message", "")
-    weechat.hook_signal("*,irc_in_privmsg", "on_private_message", "")
-    weechat.hook_signal("irc_in_notice", "on_notice", "")
-    weechat.hook_signal("irc_in_join", "on_join", "")
-    weechat.hook_signal("irc_in_quit", "on_quit", "")
+    weechat.hook_signal("*,irc_in_privmsg", "on_privmsg", "")
+    weechat.hook_signal("*,irc_in_notice", "on_notice", "")
+    weechat.hook_signal("*,irc_in_join", "on_join", "")
+    weechat.hook_signal("*,irc_in_quit", "on_quit", "")
     
     # Registrar comando
     weechat.hook_command(
