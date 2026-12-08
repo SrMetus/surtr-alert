@@ -42,8 +42,9 @@ Surtr Alert is a lightweight Python notification plugin for WeeChat.
 - Use pytest for automated tests.
 - Mock the WeeChat API when necessary.
 - Add regression tests for bug fixes.
-- Run targeted tests for the current issue.
-- Run the complete test suite before releases.
+- Write focused tests for the current issue.
+- Never execute tests, linters or syntax checks.
+- The maintainer executes all validations using uv.
 - Never claim that unexecuted tests passed.
 
 ## Git Workflow
@@ -52,7 +53,8 @@ Surtr Alert is a lightweight Python notification plugin for WeeChat.
 - Use one branch per issue.
 - Follow Conventional Commits.
 - Keep changes limited to the current issue.
-- Do not commit, push or merge without explicit approval.
+- Never perform Git or GitHub operations.
+- The maintainer manages branches, commits, pushes, issues, pull requests and merges.
 
 ## Agent Workflow
 
@@ -61,5 +63,7 @@ Surtr Alert is a lightweight Python notification plugin for WeeChat.
 - Preserve unrelated changes.
 - Avoid unnecessary repository-wide analysis.
 - Do not introduce dependencies without approval.
-- Report modified files, test results and known limitations.
+- Report modified files, implemented tests and known limitations.
+- Provide exact uv commands for manual validation.
+- Write all responses and implementation reports in Spanish.
 - Stop after completing the requested issue.

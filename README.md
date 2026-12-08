@@ -129,6 +129,37 @@ Examples:
 
 This keeps the plugin self-contained and avoids additional configuration files.
 
+### Notification delivery and expiration
+
+`notification.timeout` defaults to `5000` milliseconds. Set it with:
+
+```text
+/set plugins.var.python.surtr_alert.notification.timeout 5000
+```
+
+Values must be decimal integers from 1 through 86400000 milliseconds. Invalid
+values use 5000 milliseconds without overwriting the stored setting. Existing
+configuration keys remain supported; missing defaults are added on script load.
+Private messages and mentions now use normal urgency, including `@nick` mentions.
+
+`notify-send` receives the duration in milliseconds; the desktop notification
+server ultimately controls whether it honors expiration. Zenity rounds the
+duration up to whole seconds. Closing a Zenity dialog or its normal expiration
+does not trigger the fallback.
+
+External commands run asynchronously through WeeChat's process hooks with
+separate arguments and no shell. Each failed delivery attempts the distinct
+configured fallback once. Sound runs once after delivery completes or all
+methods fail. Process startup errors, nonzero failure codes and process timeouts
+are handled without logging private process output. Notification commands have
+a 2-second execution limit; Zenity gets its display duration plus 2 seconds.
+Audio processes have a 30-second limit. The log method writes to the existing
+`~/.weechat/logs/surtr_alert.log` path in a WeeChat-managed child process.
+
+Executable paths, including missing programs, are cached until script reload.
+Reload the script after installing or moving notification/audio programs or
+changing `PATH`.
+
 ## Custom sounds
 
 To use a custom notification sound:
@@ -144,6 +175,28 @@ To return to automatic sound detection:
 ```
 
 Surtr Alert can automatically detect supported Linux audio tools when no custom sound is configured.
+
+`sound.cmd` still accepts an executable and quoted arguments, for example
+`paplay "/path/with spaces/sound.oga"`. It takes precedence over `sound.file`.
+Shell substitutions, pipelines, redirections and environment assignments are
+no longer interpreted; direct shell commands such as `sh -c` are rejected.
+Existing commands that relied on shell syntax must be changed to a direct audio
+executable invocation. Custom sound file paths continue to support `~` expansion.
+
+### Delivery regression tests
+
+Maintainers can run only the delivery tests and the affected IRC regressions:
+
+```bash
+uv run --with pytest python -m pytest -q tests/test_notification_delivery.py tests/test_irc_events.py
+```
+
+The process mocks follow the
+[WeeChat 4.10.5 process API](https://weechat.org/files/doc/weechat/stable/weechat_plugin_api.en.html#_hook_process_hashtable):
+hook creation returns a pointer string (empty on failure), callbacks can report
+`WEECHAT_HOOK_PROCESS_RUNNING` before a final result, and `func:` workers return
+strings through callback output. Desktop/audio integration still requires a
+real WeeChat session.
 
 ## Design
 
