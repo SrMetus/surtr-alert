@@ -9,7 +9,7 @@ It monitors relevant IRC activity and sends desktop notifications so you can kee
 - Channel mention detection
 - Private message notifications
 - IRC notice notifications
-- Friend join and quit alerts
+- Per-server friend online/offline alerts with MONITOR and ISON
 - Configurable monitored channels
 - Configurable ignored nicks
 - Desktop notifications with `notify-send`
@@ -130,6 +130,111 @@ Examples:
 ```
 
 This keeps the plugin self-contained and avoids additional configuration files.
+
+### Per-server friend presence
+
+Friend presence follows nicknames on each IRC server, without requiring shared
+channels. JOIN and PART never generate friend notifications. `notify.join`
+now controls known offline → online transitions; `notify.quit` controls known
+online → offline transitions. Their existing values are preserved. The first
+observation is silent, including after loading, reconnecting, changing the
+presence method or CASEMAPPING, and adding a friend. Status is `unknown` until
+observed, then `online` or `offline`. Suppression by focus, cooldown or notification
+settings never prevents the presence state from being updated.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `friends.list` | empty | Legacy comma-separated fallback for every server |
+| `friends.list.<server>` | unset | Server list replacing the global fallback; empty disables it |
+| `presence.method` | `auto` | `auto`, `monitor`, or `ison` |
+| `presence.method.<server>` | unset | Override the global method |
+| `presence.poll_interval` | `30` | ISON polling interval in seconds, integer 1–86400 |
+| `presence.poll_interval.<server>` | unset | Override the global interval |
+
+`auto` uses MONITOR only when advertised in ISUPPORT and falls back to ISON.
+`ison` bypasses MONITOR completely: use this on networks with unreliable MONITOR.
+`monitor` requires advertised MONITOR support; without it friends remain unknown.
+Both MONITOR modes also use ISON snapshots to establish and reconcile state,
+confirm offline reports, and cover friends beyond the shared MONITOR limit.
+Recognition of `MONITOR L` alone is not considered proof of support or correctness.
+A full or failed MONITOR list switches tracking to ISON for that connection.
+Invalid methods and intervals use `auto` and 30 seconds without rewriting settings.
+
+```text
+/alert amigo add Friend
+/alert amigo del Friend
+/alert amigo list
+/alert amigo status
+/alert amigo add Friend -server NetChat
+/alert amigo del Friend -server NetChat
+/alert amigo list -server NetChat
+/alert amigo status -server NetChat
+
+/set plugins.var.python.surtr_alert.friends.list.NetChat Friend,OtherFriend
+/set plugins.var.python.surtr_alert.presence.method auto
+/set plugins.var.python.surtr_alert.presence.poll_interval 30
+/set plugins.var.python.surtr_alert.presence.method.NetChat ison
+/set plugins.var.python.surtr_alert.presence.method.ChatLatinos ison
+/set plugins.var.python.surtr_alert.presence.method.ChatZona ison
+/set plugins.var.python.surtr_alert.presence.poll_interval.NetChat 30
+/set plugins.var.python.surtr_alert.notify.join on
+/set plugins.var.python.surtr_alert.notify.quit on
+```
+
+Use the exact internal WeeChat server name. Commands default to the current
+buffer's server; from a buffer without a server they operate on the legacy global
+list. Explicit server names must exist in WeeChat and contain only ASCII letters,
+digits, dots, underscores or hyphens (up to 128 characters). Friend names use
+conservative IRC ASCII nickname syntax (up to 64 characters), also checked with
+WeeChat's native nickname validator. Server CASEMAPPING supports `ascii`,
+`strict-rfc1459` and `rfc1459` (the default if not advertised).
+
+No automatic configuration rewrite is needed. Existing `friends.list` applies
+independently to servers without an override. The first server-specific add/del
+copies that server's effective list before editing it. An explicitly empty list
+stays empty; `/unset plugins.var.python.surtr_alert.friends.list.<server>` restores
+the global fallback. Configuration changes are picked up on the next timer tick.
+
+Presence uses the documented
+[WeeChat 4.10.5 IRC signals and command redirection API](https://weechat.org/files/doc/weechat/stable/weechat_plugin_api.en.html#_hsignal_irc_redirect_command).
+Numeric 303 is accepted only through the plugin's own ISON redirection. MONITOR
+732 lists are collected until 733; neither establishes online/offline status.
+730 accepts grouped nicknames or hostmasks (only the nickname is used). 731
+requests ISON verification; 734 never implies disconnection. QUIT supplements
+presence, with duplicate suppression and protection against older poll results.
+NICK updates the old and new configured nicknames independently; friends do not
+follow accounts, people, or hostmasks across nick changes.
+
+ISON batches reserve space for reply prefixes within the IRC 512-byte line limit.
+Only one query per server is outstanding, with batches paced by the one-second
+timer. Large lists, server throttling and low-priority send queues can increase
+detection latency beyond the configured polling interval. Empty complete 303
+responses mean offline; errors, malformed/incomplete responses and timeouts do
+not. Status after a failure is the last known observation, not a live guarantee.
+A failed/ambiguous ISON transaction pauses ISON until reconnection, with a local
+status message, to avoid treating a late unlabelled response as a new snapshot.
+Syntactically complete but dishonest server replies cannot be detected reliably.
+
+MONITOR's list is shared by the entire connection. Surtr Alert reads it before
+adding missing names, respects advertised capacity, and never sends `MONITOR C`
+or `MONITOR -`. Removing a friend or unloading the script therefore leaves its
+MONITOR entry in place until the connection ends or the user manages the list.
+This protects entries also used by WeeChat or other scripts. Only replies to
+Surtr Alert's own redirected queries are consumed; unrelated raw 303/732/733
+messages do not change its state. Concurrent clients/scripts and real server
+behavior should still be exercised in the target WeeChat environment.
+
+Maintainer validation (not executed by the agent):
+
+```bash
+uv run --with pytest python -m pytest -q tests/test_friend_presence.py
+uv run --with pytest python -m pytest -q tests
+```
+
+In WeeChat 4.10.5, check initial load/reload and reconnection silence, friends
+without shared channels, all three networks with `ison`, simultaneous `/notify`
+and manual ISON/MONITOR queries, and XFCE/X11 focus suppression with Kitty.
+`/alert test`, asynchronous delivery, sound and expiration are unchanged.
 
 ### Notification delivery and expiration
 

@@ -53,6 +53,8 @@ OPTIONS = {
     
     # Amigos (lista separada por comas)
     "friends.list": "",
+    "presence.method": "auto",
+    "presence.poll_interval": "30",
     
     # Filtros
     "filters.channels": "",  # Canales a monitorizar (vacío = todos)
@@ -526,7 +528,7 @@ def parse_event(signal, message, command):
     parsed = weechat.info_get_hashtable(
         "irc_message_parse", {"message": message, "server": server}
     )
-    if not parsed or parsed.get("command") != command or not parsed.get("nick"):
+    if not parsed or parsed.get("command", "").upper() != command or not parsed.get("nick"):
         return server, {}
     return server, parsed
 
@@ -610,44 +612,436 @@ def on_notice(data, signal, msg):
     return weechat.WEECHAT_RC_OK
 
 
-def on_join(data, signal, msg):
-    """Notify when a friend joins, including IRCv3 extended JOIN events."""
-    if get_config("notify.join", "on") != "on":
+# ------------------------------------------------------------
+# PER-SERVER FRIEND PRESENCE
+# ------------------------------------------------------------
+
+presence_servers = {}
+presence_requests = {}
+presence_sequence = 0
+presence_session = str(time.time_ns())
+PRESENCE_TIMEOUT = 15
+
+
+def valid_server(server):
+    """Allow only safe, configured WeeChat server identifiers."""
+    return bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", server)
+                and weechat.info_get("irc_ptr_server", server))
+
+
+def valid_friend(server, nick):
+    """Bound wire size and reject separators before native nick validation."""
+    pattern = r"[A-Za-z\[\]\\`_^{|}][A-Za-z0-9\[\]\\`_^{|}-]{0,63}"
+    return bool(re.fullmatch(pattern, nick)
+                and weechat.info_get("irc_is_nick", f"{server},{nick}") == "1")
+
+
+def presence_option(server, key, default):
+    """A server override replaces the global value, including empty lists."""
+    return get_config(f"{key}.{server}", get_config(key, default))
+
+
+def presence_interval(server):
+    value = presence_option(server, "presence.poll_interval", "30")
+    if re.fullmatch(r"[0-9]{1,5}", value) and 1 <= int(value) <= 86400:
+        return int(value)
+    return 30
+
+
+def irc_parameters(parsed):
+    """Preserve an empty trailing parameter and support older native parsers."""
+    arguments = parsed.get("arguments", "")
+    result = []
+    while arguments:
+        if arguments.startswith(":"):
+            result.append(arguments[1:])
+            break
+        word, _, arguments = arguments.partition(" ")
+        result.append(word)
+        arguments = arguments.lstrip(" ")
+    return result
+
+
+def presence_batches(nicks, separator=" "):
+    """Reserve room for numeric prefixes as well as the 512-byte IRC limit."""
+    batch = []
+    for nick in nicks:
+        if batch and len(separator.join(batch + [nick]).encode("utf-8")) > 300:
+            yield batch
+            batch = []
+        batch.append(nick)
+    if batch:
+        yield batch
+
+
+class FriendPresence:
+    """Keep nickname observations independent of channel membership."""
+
+    def __init__(self, server):
+        self.server = server
+        self.mapping = ""
+        self.method = ""
+        self.names = {}
+        self.states = {}
+        self.revisions = {}
+        self.serial = 0
+        self.pending = None
+        self.queue = []
+        self.next_poll = 0
+        self.monitor_due = 0
+        self.monitor_members = set()
+        self.monitor_failed = False
+        self.ison_failed = False
+        self.refresh()
+
+    def fold(self, nick):
+        value = nick.lower()
+        if self.mapping in ("rfc1459", "strict-rfc1459"):
+            value = value.translate(str.maketrans("[]\\", "{}|"))
+        if self.mapping == "rfc1459":
+            value = value.replace("^", "~")
+        return value
+
+    def refresh(self):
+        mapping = weechat.info_get(
+            "irc_server_isupport_value", f"{self.server},CASEMAPPING"
+        ) or "rfc1459"
+        method = presence_option(self.server, "presence.method", "auto")
+        if method not in ("auto", "monitor", "ison"):
+            method = "auto"
+        if mapping != self.mapping or method != self.method:
+            self.states.clear()
+            self.revisions.clear()
+            self.queue.clear()
+            self.monitor_members.clear()
+            self.monitor_due = self.next_poll = 0
+        self.mapping, self.method = mapping, method
+        names = {}
+        for nick in presence_option(self.server, "friends.list", "").split(","):
+            nick = nick.strip()
+            if valid_friend(self.server, nick):
+                names[self.fold(nick)] = nick
+        for key in self.names.keys() - names.keys():
+            self.states.pop(key, None)
+            self.revisions.pop(key, None)
+        for key in names.keys() - self.names.keys():
+            self.states[key] = "unknown"
+            self.serial += 1
+            self.revisions[key] = self.serial
+            self.next_poll = self.monitor_due = 0
+        self.names = names
+        for key in names:
+            self.states.setdefault(key, "unknown")
+            self.revisions.setdefault(key, 0)
+
+    def observe(self, nick, status):
+        key = self.fold(nick)
+        if key not in self.names:
+            return
+        previous = self.states[key]
+        self.states[key] = status
+        self.serial += 1
+        self.revisions[key] = self.serial
+        if previous == "unknown" or previous == status:
+            return
+        online = status == "online"
+        option = "notify.join" if online else "notify.quit"
+        if get_config(option, "on" if online else "off") != "on":
+            return
+        name = self.names[key]
+        notify_event(
+            self.server, key, "join" if online else "quit",
+            "👋 Friend online" if online else "👋 Friend offline",
+            f"{name} is {status} on {self.server}",
+            "normal" if online else "low",
+        )
+
+    def monitor_supported(self):
+        return (self.method != "ison" and not self.monitor_failed
+                and weechat.info_get(
+                    "irc_server_isupport", f"{self.server},MONITOR"
+                ) == "1")
+
+    def send(self, command):
+        # All variable command arguments originate in validated names.
+        weechat.hook_signal_send(
+            "irc_input_send", weechat.WEECHAT_HOOK_SIGNAL_STRING,
+            f"{self.server};;priority_low;;/quote {command}",
+        )
+
+    def request(self, kind, nicks=()):
+        global presence_sequence
+        presence_sequence += 1
+        token = f"{SCRIPT_NAME}_{presence_session}_{presence_sequence}"
+        pattern = "ison" if kind == "ison" else "surtr_monitor_list"
+        if kind == "monitor":
+            weechat.hook_hsignal_send("irc_redirect_pattern", {
+                "pattern": pattern, "timeout": str(PRESENCE_TIMEOUT),
+                "cmd_start": "732", "cmd_stop": "733",
+            })
+        command = "ISON " + " ".join(nicks) if kind == "ison" else "MONITOR L"
+        request = {
+            "owner": self, "kind": kind, "nicks": list(nicks),
+            "revisions": dict(self.revisions), "method": self.method,
+            "mapping": self.mapping, "started": time.monotonic(),
+            "command": command,
+        }
+        self.pending = token
+        presence_requests[token] = request
+        weechat.hook_hsignal_send("irc_redirect_command", {
+            "server": self.server, "pattern": pattern, "signal": token,
+            "timeout": str(PRESENCE_TIMEOUT),
+        })
+        self.send(command)
+
+    def tick(self, now):
+        self.refresh()
+        if self.pending:
+            request = presence_requests.get(self.pending)
+            if request and now - request["started"] > PRESENCE_TIMEOUT + 5:
+                presence_requests.pop(self.pending, None)
+                self.failed(request["kind"])
+                self.pending = None
+            return
+        if not self.names:
+            return
+        if (self.method == "monitor" and not self.monitor_failed
+                and not self.monitor_supported()):
+            return
+        if self.queue and not self.ison_failed:
+            batch = self.queue.pop(0)
+            batch = [nick for nick in batch if self.fold(nick) in self.names]
+            if batch:
+                self.request("ison", batch)
+                return
+        if self.monitor_supported() and now >= self.monitor_due:
+            self.monitor_due = now + max(30, presence_interval(self.server))
+            self.request("monitor")
+        elif now >= self.next_poll and not self.ison_failed:
+            self.next_poll = now + presence_interval(self.server)
+            self.queue = list(presence_batches(self.names.values()))
+            self.request("ison", self.queue.pop(0))
+
+    def failed(self, kind):
+        # Untagged late replies cannot be correlated safely after a timeout.
+        if kind == "ison":
+            self.ison_failed = True
+            self.queue.clear()
+        else:
+            self.monitor_failed = True
+        weechat.prnt("", f"Surtr Alert: {self.server} {kind} unavailable; "
+                     "presence retained, reconnect to retry.")
+
+    def accept_list(self, members):
+        self.monitor_members = {self.fold(nick) for nick in members}
+        limit = weechat.info_get(
+            "irc_server_isupport_value", f"{self.server},MONITOR"
+        )
+        capacity = len(self.names)
+        if limit.isdigit():
+            capacity = max(0, int(limit) - len(self.monitor_members))
+        missing = [nick for key, nick in self.names.items()
+                   if key not in self.monitor_members][:capacity]
+        for batch in presence_batches(missing, ","):
+            self.send("MONITOR + " + ",".join(batch))
+        # Never remove entries: IRC provides no subscription ownership.
+
+
+def presence_reply_cb(data, signal, result):
+    token = result.get("signal", "")
+    request = presence_requests.pop(token, None)
+    if request is None:
         return weechat.WEECHAT_RC_OK
-    try:
-        server, parsed = parse_event(signal, msg, "JOIN")
-        if not parsed:
+    tracker = request["owner"]
+    if (presence_servers.get(tracker.server) is not tracker
+            or tracker.pending != token):
+        return weechat.WEECHAT_RC_OK
+    tracker.pending = None
+    if result.get("server") != tracker.server or result.get("error"):
+        tracker.failed(request["kind"])
+        return weechat.WEECHAT_RC_OK
+    tracker.refresh()
+    if (request["mapping"] != tracker.mapping
+            or request["method"] != tracker.method):
+        return weechat.WEECHAT_RC_OK
+    rows = []
+    for line in result.get("output", "").splitlines():
+        parsed = weechat.info_get_hashtable(
+            "irc_message_parse", {"message": line, "server": tracker.server}
+        )
+        rows.append((parsed.get("command", "").upper(), irc_parameters(parsed)))
+    if request["kind"] == "ison":
+        # A complete ISON response is exactly one 303, including an empty list.
+        if len(rows) != 1 or rows[0][0] != "303" or len(rows[0][1]) != 2:
+            tracker.failed("ison")
             return weechat.WEECHAT_RC_OK
-        sender = parsed["nick"]
-        channel = parsed.get("channel", "")
-        if sender.lower() in friends and channel:
-            notify_event(
-                server, sender, "join",
-                "👋 Amigo conectado",
-                f"{sender} se ha conectado a {channel}",
-                "normal",
-            )
-    except Exception:
-        debug_log("Unable to process JOIN event")
+        target, body = rows[0][1]
+        requested = {tracker.fold(nick) for nick in request["nicks"]}
+        online = body.split()
+        if (tracker.fold(target) != tracker.fold(get_current_nick(tracker.server))
+                or any(not valid_friend(tracker.server, nick) for nick in online)
+                or not {tracker.fold(nick) for nick in online} <= requested):
+            tracker.failed("ison")
+            return weechat.WEECHAT_RC_OK
+        online = {tracker.fold(nick) for nick in online}
+        for nick in request["nicks"]:
+            key = tracker.fold(nick)
+            # QUIT/NICK or a new MONITOR event supersedes an older poll.
+            if tracker.revisions.get(key) == request["revisions"].get(key):
+                tracker.observe(nick, "online" if key in online else "offline")
+    else:
+        recipient = tracker.fold(get_current_nick(tracker.server))
+        if (not rows or rows[-1][0] != "733"
+                or any(len(params) != 2 or tracker.fold(params[0]) != recipient
+                       for _, params in rows)
+                or any(code != "732" for code, _ in rows[:-1])):
+            tracker.failed("monitor")
+            return weechat.WEECHAT_RC_OK
+        members = [nick for _, params in rows[:-1]
+                   for nick in params[1].split(",")]
+        if all(valid_friend(tracker.server, nick) for nick in members):
+            tracker.accept_list(members)
+        else:
+            tracker.failed("monitor")
     return weechat.WEECHAT_RC_OK
 
 
-def on_quit(data, signal, msg):
-    """Notify once per friend QUIT, with or without a quit reason."""
-    if get_config("notify.quit", "off") != "on":
+def presence_signal_cb(data, signal, message):
+    server, _, event = signal.partition(",")
+    tracker = presence_servers.get(server)
+    if tracker is None:
         return weechat.WEECHAT_RC_OK
-    try:
-        server, parsed = parse_event(signal, msg, "QUIT")
-        if parsed and parsed["nick"].lower() in friends:
-            notify_event(
-                server, parsed["nick"], "quit",
-                "👋 Amigo desconectado",
-                f"{parsed['nick']} se ha ido",
-                "low",
-            )
-    except Exception:
-        debug_log("Unable to process QUIT event")
+    command = event.rsplit("_", 1)[-1].upper()
+    if command not in ("730", "731", "734", "QUIT", "NICK", "005"):
+        return weechat.WEECHAT_RC_OK
+    if command == "005":
+        tracker.refresh()
+        return weechat.WEECHAT_RC_OK
+    parsed = weechat.info_get_hashtable(
+        "irc_message_parse", {"message": message, "server": server}
+    )
+    if parsed.get("command", "").upper() != command:
+        return weechat.WEECHAT_RC_OK
+    params = irc_parameters(parsed)
+    if command in ("730", "731") and tracker.monitor_supported():
+        if (len(params) == 2
+                and tracker.fold(params[0]) == tracker.fold(get_current_nick(server))):
+            for entry in params[1].split(","):
+                nick = entry.split("!", 1)[0]
+                if (not valid_friend(server, nick)
+                        or tracker.fold(nick) not in tracker.names):
+                    continue
+                if command == "730":
+                    tracker.observe(nick, "online")
+                else:
+                    # Some networks report false MONITOR offline results.
+                    tracker.next_poll = 0
+    elif command == "734" and tracker.monitor_supported():
+        # A full shared list is not evidence of any friend's presence.
+        tracker.monitor_failed = True
+        tracker.next_poll = 0
+    elif command == "QUIT":
+        nick = parsed.get("nick", "")
+        if valid_friend(server, nick):
+            if tracker.fold(nick) == tracker.fold(get_current_nick(server)):
+                presence_connection_cb("", "irc_server_disconnected", server)
+            else:
+                tracker.observe(nick, "offline")
+    elif command == "NICK" and len(params) == 1:
+        old, new = parsed.get("nick", ""), params[0]
+        if valid_friend(server, old) and valid_friend(server, new):
+            if tracker.fold(old) != tracker.fold(new):
+                tracker.observe(old, "offline")
+                tracker.observe(new, "online")
     return weechat.WEECHAT_RC_OK
+
+
+def presence_connection_cb(data, signal, server):
+    previous = presence_servers.pop(server, None)
+    if previous and previous.pending:
+        presence_requests.pop(previous.pending, None)
+    for key in list(cooldown_cache):
+        if key[0] == server and key[2] in ("join", "quit"):
+            cooldown_cache.pop(key, None)
+    if focus_pending:
+        focus_pending["events"][:] = [
+            event for event in focus_pending["events"]
+            if not (event[0][0] == server and event[0][2] in ("join", "quit"))
+        ]
+    if signal == "irc_server_connected" and valid_server(server):
+        presence_servers[server] = FriendPresence(server)
+    return weechat.WEECHAT_RC_OK
+
+
+def presence_timer_cb(data, remaining_calls):
+    # Discover already connected servers on reload without retaining snapshots.
+    servers = weechat.infolist_get("irc_server", "", "")
+    if servers:
+        try:
+            while weechat.infolist_next(servers):
+                server = weechat.infolist_string(servers, "name")
+                if (weechat.infolist_integer(servers, "is_connected")
+                        and server not in presence_servers and valid_server(server)):
+                    presence_servers[server] = FriendPresence(server)
+        finally:
+            weechat.infolist_free(servers)
+    for tracker in list(presence_servers.values()):
+        tracker.tick(time.monotonic())
+    return weechat.WEECHAT_RC_OK
+
+
+def friend_command(buffer, arguments):
+    """Select an explicit server, buffer server, or legacy global list."""
+    global friends
+    parts = arguments.split()
+    action = parts.pop(0).lower() if parts else "list"
+    server = weechat.buffer_get_string(buffer, "localvar_server") or ""
+    if "-server" in parts:
+        index = parts.index("-server")
+        if index + 1 >= len(parts):
+            weechat.prnt("", "Usage: /alert amigo add|del <nick> [-server <server>]")
+            return
+        server = parts[index + 1]
+        del parts[index:index + 2]
+    if ((server and not valid_server(server))
+            or action not in ("add", "del", "list", "status")):
+        weechat.prnt("", "Invalid server or friend action")
+        return
+    key = f"friends.list.{server}" if server else "friends.list"
+    tracker = presence_servers.get(server)
+    if tracker:
+        tracker.refresh()
+    # Disconnected servers still use their last advertised CASEMAPPING.
+    comparison = tracker or (FriendPresence(server) if server else None)
+    fold = comparison.fold if comparison else str.lower
+    value = (presence_option(server, "friends.list", "")
+             if server else get_config(key, ""))
+    names = {fold(nick.strip()): nick.strip()
+             for nick in value.split(",") if nick.strip()}
+    if action in ("list", "status") and not parts:
+        for nick in names.values():
+            status = (tracker.states.get(fold(nick), "unknown")
+                      if tracker else "unknown")
+            weechat.prnt("", f"{server or 'global'}: {nick} ({status})")
+        if not names:
+            weechat.prnt("", f"{server or 'global'}: no friends")
+    elif (action in ("add", "del") and len(parts) == 1
+          and valid_friend(server, parts[0])):
+        nick = parts[0]
+        if action == "add":
+            names[fold(nick)] = nick
+        else:
+            names.pop(fold(nick), None)
+        set_config(key, ",".join(sorted(names.values())))
+        if not server:
+            friends = {nick.lower() for nick in names.values()}
+        for current in presence_servers.values():
+            current.refresh()
+        weechat.prnt("", f"Friends updated: {server or 'global'}")
+    else:
+        weechat.prnt("", "Usage: /alert amigo add|del <nick> [-server <server>] "
+                     "or /alert amigo list|status [-server <server>]")
+
 
 # ------------------------------------------------------------
 # COMANDOS
@@ -681,28 +1075,10 @@ def cmd_alert(data, buffer, args):
             weechat.prnt("", f"🐛 Debug: {'ON' if debug else 'OFF'}")
         return weechat.WEECHAT_RC_OK
     
-    # Comando: /alert amigo add|del|list
     if cmd == "amigo":
-        if len(args_parts) < 3:
-            weechat.prnt("", "📋 Amigos: " + ", ".join(friends) if friends else "(ninguno)")
-            return weechat.WEECHAT_RC_OK
-        
-        action = args_parts[1].lower()
-        nick_friend = args_parts[2].lower()
-        
-        if action == "add":
-            friends.add(nick_friend)
-            set_config("friends.list", ",".join(friends))
-            weechat.prnt("", f"✅ Amigo añadido: {nick_friend}")
-        elif action == "del":
-            if nick_friend in friends:
-                friends.remove(nick_friend)
-                set_config("friends.list", ",".join(friends))
-                weechat.prnt("", f"✅ Amigo eliminado: {nick_friend}")
-            else:
-                weechat.prnt("", f"⚠️ {nick_friend} no está en la lista")
+        friend_command(buffer, args.partition(" ")[2])
         return weechat.WEECHAT_RC_OK
-    
+
     # Comando: /alert ignore add|del|list
     if cmd == "ignore":
         if len(args_parts) < 3:
@@ -818,7 +1194,7 @@ def cmd_alert(data, buffer, args):
     weechat.prnt("", "  /alert method <m>        - terminal|notify-send|zenity|log")
     weechat.prnt("", "  /alert sound on|off      - Activa/desactiva sonido")
     weechat.prnt("", "  /alert soundfile <ruta|clear> - Sonido personalizado")
-    weechat.prnt("", "  /alert amigo add|del <n> - Gestiona amigos")
+    weechat.prnt("", "  /alert amigo add|del <n> [-server <server>]")
     weechat.prnt("", "  /alert ignore add|del <n>- Gestiona ignorados")
     weechat.prnt("", "  /alert channel add|del <c>- Gestiona canales")
     weechat.prnt("", "  /alert test         - Probar notificación")
@@ -863,10 +1239,19 @@ def init_plugin():
     get_current_nick()
     
     # Registrar hooks
-    weechat.hook_signal("*,irc_in_privmsg", "on_privmsg", "")
-    weechat.hook_signal("*,irc_in_notice", "on_notice", "")
-    weechat.hook_signal("*,irc_in_join", "on_join", "")
-    weechat.hook_signal("*,irc_in_quit", "on_quit", "")
+    weechat.hook_signal("*,irc_in_PRIVMSG", "on_privmsg", "")
+    weechat.hook_signal("*,irc_in_NOTICE", "on_notice", "")
+    for command in ("730", "731", "734", "QUIT", "NICK"):
+        weechat.hook_signal(f"*,irc_in_{command}", "presence_signal_cb", "")
+    weechat.hook_signal("*,irc_in2_005", "presence_signal_cb", "")
+    for signal in ("irc_server_connected", "irc_server_disconnected",
+                   "irc_server_connecting"):
+        weechat.hook_signal(signal, "presence_connection_cb", "")
+    weechat.hook_hsignal(
+        f"irc_redirection_{SCRIPT_NAME}_{presence_session}_*",
+        "presence_reply_cb", "",
+    )
+    weechat.hook_timer(1000, 0, 0, "presence_timer_cb", "")
     
     # Registrar comando
     weechat.hook_command(
@@ -879,7 +1264,7 @@ def init_plugin():
         "  /alert method <m>   - Método: terminal|notify-send|zenity|log\n"
         "  /alert sound on|off - Sonido\n"
 "  /alert soundfile <ruta|clear> - Sonido personalizado\n"
-        "  /alert amigo add|del <nick> - Gestiona amigos\n"
+        "  /alert amigo add|del <nick> [-server <server>]; list|status\n"
         "  /alert ignore add|del <nick> - Gestiona ignorados\n"
         "  /alert channel add|del <canal> - Gestiona canales",
         "",

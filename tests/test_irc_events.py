@@ -25,10 +25,18 @@ def plugin(monkeypatch):
             server, target = arguments.split(",", 1)
             prefixes = "#&" if server == "alpha" else "#&+!"
             return "1" if target.startswith(tuple(prefixes)) else "0"
+        if name == "irc_ptr_server":
+            return "0x1" if arguments in nicks and arguments else ""
+        if name == "irc_is_nick":
+            return "1"
+        if name in ("irc_server_isupport", "irc_server_isupport_value"):
+            return ""
         raise AssertionError(f"Unexpected info request: {name}")
 
     api.info_get.side_effect = info_get
-    api.config_get.side_effect = lambda key: key
+    api.config_get.side_effect = lambda key: (
+        key if key.removeprefix("plugins.var.python.surtr_alert.") in settings else ""
+    )
     api.config_string.side_effect = lambda key: settings[
         key.removeprefix("plugins.var.python.surtr_alert.")
     ]
@@ -85,7 +93,7 @@ def emit(plugin, command, arguments="", *, sender="Friend", server="alpha",
     signal = f"{server},irc_in_{command}"
     for call in plugin.api.hook_signal.call_args_list:
         pattern, callback, data = call.args
-        if fnmatch.fnmatchcase(signal.lower(), pattern.lower()):
+        if fnmatch.fnmatchcase(signal, pattern):
             result = getattr(plugin.module, callback)(data, signal, raw)
             assert result == plugin.api.WEECHAT_RC_OK
     return raw
@@ -165,13 +173,6 @@ def test_message_filters_and_self_echoes(plugin):
 @pytest.mark.parametrize("command,arguments,channel,title,body,urgency", [
     ("NOTICE", "MyNick :hello", "", "📌 Notice", "Friend: hello", "low"),
     ("NOTICE", "#room hello", "#room", "📌 Notice", "Friend: hello", "low"),
-    ("JOIN", ":#room", "#room", "👋 Amigo conectado",
-     "Friend se ha conectado a #room", "normal"),
-    ("JOIN", "#room account :Real Name", "#room", "👋 Amigo conectado",
-     "Friend se ha conectado a #room", "normal"),
-    ("QUIT", ":leaving now", "", "👋 Amigo desconectado",
-     "Friend se ha ido", "low"),
-    ("QUIT", "", "", "👋 Amigo desconectado", "Friend se ha ido", "low"),
 ])
 @pytest.mark.parametrize("tags", ["", "@time=2026-01-01T00:00:00Z "])
 def test_other_event_hooks_and_parsing(
@@ -263,9 +264,8 @@ def test_registration_preserves_existing_options(plugin):
     plugin.module.init_plugin()
     assert plugin.settings["notify.pv"] == "off"
     assert plugin.module.friends == {"friend"}
-    assert [call.args for call in plugin.api.hook_signal.call_args_list] == [
-        ("*,irc_in_privmsg", "on_privmsg", ""),
-        ("*,irc_in_notice", "on_notice", ""),
-        ("*,irc_in_join", "on_join", ""),
-        ("*,irc_in_quit", "on_quit", ""),
-    ]
+    hooks = [call.args for call in plugin.api.hook_signal.call_args_list]
+    assert ("*,irc_in_PRIVMSG", "on_privmsg", "") in hooks
+    assert ("*,irc_in_NOTICE", "on_notice", "") in hooks
+    assert ("*,irc_in_QUIT", "presence_signal_cb", "") in hooks
+    assert not any("JOIN" in pattern for pattern, _, _ in hooks)

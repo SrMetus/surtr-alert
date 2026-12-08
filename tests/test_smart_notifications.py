@@ -282,8 +282,7 @@ def test_config_change_during_query_fails_open(smart, key, value):
 
 @pytest.mark.parametrize("command,kind,target", [
     ("PRIVMSG", "pv", "Me"), ("PRIVMSG", "mention", "#room"),
-    ("NOTICE", "notice", "Me"), ("JOIN", "join", "#room"),
-    ("QUIT", "quit", ""),
+    ("NOTICE", "notice", "Me"),
 ])
 def test_irc_routes_event_identity_to_cooldown(smart, command, kind, target):
     d = smart
