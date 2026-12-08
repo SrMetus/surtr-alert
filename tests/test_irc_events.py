@@ -41,6 +41,9 @@ def plugin(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     settings.update(module.OPTIONS)
+    # These tests isolate IRC routing; smart filtering has its own suite.
+    settings["focus.suppress"] = "off"
+    settings["antispam.enabled"] = "off"
     monkeypatch.setattr(module, "detect_sound_system", Mock(return_value=None))
     monkeypatch.setattr(module, "play_notification_sound", Mock())
     api.WEECHAT_HOOK_PROCESS_RUNNING = -1

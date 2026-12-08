@@ -15,6 +15,7 @@ import shutil
 import os
 import re
 import time
+import json
 from pathlib import Path
 
 # ------------------------------------------------------------
@@ -36,6 +37,10 @@ OPTIONS = {
     "notify.join": "on",
     "notify.quit": "off",
     "notification.timeout": "5000",  # Desktop expiration in milliseconds
+    "focus.suppress": "on",
+    "focus.window_title": "weechat",
+    "antispam.enabled": "on",
+    "antispam.cooldown": "5",
     
     # Métodos
     "method.primary": "notify-send",  # terminal, notify-send, zenity, log
@@ -70,6 +75,10 @@ pending_processes = {}
 process_sequence = 0
 PROCESS_TIMEOUT = 2000
 SOUND_TIMEOUT = 30000
+FOCUS_TIMEOUT = 500
+SMART_CACHE_LIMIT = 1024
+cooldown_cache = {}
+focus_pending = None
 
 # ------------------------------------------------------------
 # FUNCIONES DE UTILIDAD
@@ -169,13 +178,15 @@ def notification_timeout():
     return 5000
 
 
-def start_process(arguments, timeout, completion, log_entry=None):
+def start_process(arguments, timeout, completion, log_entry=None,
+                  capture_output=False):
     """Start one native async job and retain state until its final callback."""
     global process_sequence
     process_sequence += 1
     token = str(process_sequence)
     pending_processes[token] = {
         "completion": completion, "log_entry": log_entry, "output": "",
+        "capture_output": capture_output,
     }
     try:
         if log_entry is not None:
@@ -208,11 +219,12 @@ def process_cb(data, command, return_code, out, err):
     job = pending_processes.get(data)
     if job is None:
         return weechat.WEECHAT_RC_OK
-    if job["log_entry"] is not None:
-        # The worker returns only a short status, never notification content.
+    if job["log_entry"] is not None or job["capture_output"]:
+        # Capture only explicit query output or the log worker's short status.
         if isinstance(out, bytes):
-            out = out.decode("ascii", errors="replace")
-        job["output"] = (job["output"] + out)[:16]
+            out = out.decode("utf-8", errors="replace")
+        limit = 16384 if job["capture_output"] else 16
+        job["output"] = (job["output"] + out)[:limit]
     if return_code == weechat.WEECHAT_HOOK_PROCESS_RUNNING:
         return weechat.WEECHAT_RC_OK
     pending_processes.pop(data)
@@ -322,6 +334,144 @@ def send_notification(title, message, urgency="normal"):
     }
     deliver_next(state)
 
+
+def smart_enabled(key):
+    """Validate new boolean options without overwriting user settings."""
+    value = get_config(key, "on").strip().lower()
+    if value not in ("on", "off"):
+        debug_log(f"Invalid {key}; using on")
+    return value != "off"
+
+
+def focus_title():
+    """Use an exact, case-sensitive title; reject empty/control-filled values."""
+    value = get_config("focus.window_title", "weechat")
+    if (not value.strip() or len(value) > 1024
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+        debug_log("Invalid focus.window_title; using weechat")
+        return "weechat"
+    return value
+
+
+def cooldown_seconds():
+    """Accept whole seconds from 1 to 86400, defaulting to five."""
+    value = get_config("antispam.cooldown", "5").strip()
+    if re.fullmatch(r"[0-9]{1,5}", value) and 1 <= int(value) <= 86400:
+        return int(value)
+    debug_log("Invalid antispam.cooldown; using 5 seconds")
+    return 5
+
+
+def release_notification(event):
+    """Reserve the cooldown before starting any asynchronous delivery."""
+    key, title, message, urgency = event
+    if smart_enabled("antispam.enabled"):
+        now = time.monotonic()
+        duration = cooldown_seconds()
+        for cached_key, timestamp in list(cooldown_cache.items()):
+            if now - timestamp >= duration:
+                del cooldown_cache[cached_key]
+        if key in cooldown_cache:
+            return
+        if len(cooldown_cache) >= SMART_CACHE_LIMIT:
+            del cooldown_cache[next(iter(cooldown_cache))]
+        cooldown_cache[key] = now
+    else:
+        cooldown_cache.clear()
+    send_notification(title, message, urgency)
+
+
+def active_window(output):
+    """Accept only a native xprop window-id response, never arbitrary input."""
+    match = re.fullmatch(
+        r"\s*_NET_ACTIVE_WINDOW\(WINDOW\): window id # (0x[0-9a-fA-F]+)(?:,\s*0x0)*\s*",
+        output,
+    )
+    if match and int(match[1], 16):
+        return match[1].lower()
+    return None
+
+
+def window_title(output):
+    """Prefer the EWMH title, falling back to the legacy WM_NAME property."""
+    for name in ("_NET_WM_NAME", "WM_NAME"):
+        match = re.search(
+            rf'^{name}\([^\n)]+\) = ("(?:[^"\\\n]|\\.)*")$',
+            output, re.MULTILINE,
+        )
+        if match:
+            try:
+                return json.loads(match[1])
+            except ValueError:
+                return None
+    return None
+
+
+def finish_focus(batch, focused):
+    """Release each waiting event once; configuration may change mid-query."""
+    global focus_pending
+    if focus_pending is not batch:
+        return
+    focus_pending = None
+    suppress = (focused and smart_enabled("focus.suppress")
+                and focus_title() == batch["title"])
+    if not suppress:
+        for event in batch["events"]:
+            release_notification(event)
+
+
+def query_focus(batch):
+    """Read active window, its title, then confirm the window is still active."""
+    def confirmed(code, output):
+        # A changed window makes this snapshot uncertain: fail open.
+        finish_focus(batch, code == 0 and active_window(output) == batch["id"])
+
+    def titled(code, output):
+        if code != 0 or window_title(output) != batch["title"]:
+            finish_focus(batch, False)
+            return
+        start_process(
+            ["xprop", "-root", "_NET_ACTIVE_WINDOW"], FOCUS_TIMEOUT,
+            confirmed, capture_output=True,
+        )
+
+    def selected(code, output):
+        window = active_window(output) if code == 0 else None
+        if window is None:
+            finish_focus(batch, False)
+            return
+        batch["id"] = window
+        start_process(
+            ["xprop", "-id", window, "_NET_WM_NAME", "WM_NAME"],
+            FOCUS_TIMEOUT, titled, capture_output=True,
+        )
+
+    start_process(
+        ["xprop", "-root", "_NET_ACTIVE_WINDOW"], FOCUS_TIMEOUT,
+        selected, capture_output=True,
+    )
+
+
+def notify_event(server, sender, event_type, title, message, urgency="normal"):
+    """Apply shared focus detection and per-server/sender/event throttling."""
+    global focus_pending
+    event = ((server, sender.lower(), event_type), title, message, urgency)
+    session = os.environ.get("XDG_SESSION_TYPE", "").lower()
+    if (not smart_enabled("focus.suppress") or not os.environ.get("DISPLAY")
+            or session not in ("", "x11") or os.environ.get("WAYLAND_DISPLAY")
+            or not find_program("xprop")):
+        release_notification(event)
+        return
+    if focus_pending is not None:
+        if len(focus_pending["events"]) < SMART_CACHE_LIMIT:
+            focus_pending["events"].append(event)
+        else:
+            # Under overload, unavailable focus information must fail open.
+            release_notification(event)
+        return
+    focus_pending = {"title": focus_title(), "events": [event]}
+    query_focus(focus_pending)
+
 # ------------------------------------------------------------
 # DETECCIÓN DE MENCIONES
 # ------------------------------------------------------------
@@ -414,6 +564,7 @@ def on_privmsg(data, signal, msg):
                     or not is_mention(message, server)):
                 return weechat.WEECHAT_RC_OK
             title = f"📢 Mención en {target}"
+            event_type = "mention"
             urgency = "normal"
         else:
             # Only messages addressed to this server's nick are private.
@@ -421,9 +572,11 @@ def on_privmsg(data, signal, msg):
                     or get_config("notify.pv", "on") != "on"):
                 return weechat.WEECHAT_RC_OK
             title = "💬 Mensaje privado"
+            event_type = "pv"
             urgency = "normal"
 
-        send_notification(
+        notify_event(
+            server, sender, event_type,
             title,
             f"{sender}: {message[:80]}{'...' if len(message) > 80 else ''}",
             urgency,
@@ -446,7 +599,8 @@ def on_notice(data, signal, msg):
         if not target or not message:
             return weechat.WEECHAT_RC_OK
         sender = parsed["nick"]
-        send_notification(
+        notify_event(
+            server, sender, "notice",
             "📌 Notice",
             f"{sender}: {message[:80]}{'...' if len(message) > 80 else ''}",
             "low",
@@ -467,7 +621,8 @@ def on_join(data, signal, msg):
         sender = parsed["nick"]
         channel = parsed.get("channel", "")
         if sender.lower() in friends and channel:
-            send_notification(
+            notify_event(
+                server, sender, "join",
                 "👋 Amigo conectado",
                 f"{sender} se ha conectado a {channel}",
                 "normal",
@@ -484,7 +639,8 @@ def on_quit(data, signal, msg):
     try:
         server, parsed = parse_event(signal, msg, "QUIT")
         if parsed and parsed["nick"].lower() in friends:
-            send_notification(
+            notify_event(
+                server, parsed["nick"], "quit",
                 "👋 Amigo desconectado",
                 f"{parsed['nick']} se ha ido",
                 "low",
