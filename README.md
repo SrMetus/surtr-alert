@@ -15,6 +15,8 @@ It monitors relevant IRC activity and sends desktop notifications so you can kee
 - Desktop notifications with `notify-send`
 - Terminal, Zenity, and local log fallbacks
 - Optional notification sounds
+- Asynchronous X11 window focus suppression
+- Per-server, sender and event notification cooldown
 - Custom sound file support
 - Native WeeChat plugin configuration
 - Debug mode for troubleshooting
@@ -160,6 +162,70 @@ Executable paths, including missing programs, are cached until script reload.
 Reload the script after installing or moving notification/audio programs or
 changing `PATH`.
 
+### Window focus and anti-spam
+
+New settings are added on load without changing existing configuration:
+
+| Setting | Default | Accepted values |
+| --- | --- | --- |
+| `focus.suppress` | `on` | `on`, `off` |
+| `focus.window_title` | `weechat` | Exact, case-sensitive window title |
+| `antispam.enabled` | `on` | `on`, `off` |
+| `antispam.cooldown` | `5` | Integer seconds, 1 through 86400 |
+
+```text
+/set plugins.var.python.surtr_alert.focus.suppress on
+/set plugins.var.python.surtr_alert.focus.window_title weechat
+/set plugins.var.python.surtr_alert.antispam.enabled on
+/set plugins.var.python.surtr_alert.antispam.cooldown 5
+```
+
+Focus detection optionally uses `xprop` and an X11 window manager supporting
+`_NET_ACTIVE_WINDOW`. It reads the active window's `_NET_WM_NAME`, falling back
+to `WM_NAME`, and compares the complete title. It does not depend on a terminal
+class, a fixed PID, a fixed window ID, or the current WeeChat buffer. In the
+target XFCE/X11 setup, Kitty's title must remain `weechat`; another Kitty window
+with a different title does not suppress notifications. Configure another title
+if needed. Invalid booleans use `on`; invalid cooldowns use 5 seconds. Empty,
+whitespace-only, control-containing or over-1024-character titles use `weechat`.
+Stored settings are never overwritten by validation.
+
+Events waiting for focus detection share one asynchronous query sequence.
+Each `xprop` process has a 500 ms timeout. A matching title is followed by a
+second active-window lookup to reject a changed snapshot. Focus results are
+not cached between batches. A focused matching window suppresses the entire
+event, including desktop delivery, fallbacks and sound. A minimized or
+background WeeChat window permits delivery. Focus-suppressed events do not
+start the cooldown.
+
+Missing `xprop`, missing `DISPLAY`, non-X11 sessions (including Wayland), process
+errors, timeouts and unrecognized results permit notifications. Reload after
+installing `xprop`, since executable lookup caches missing programs too.
+Native Wayland detection is not supported. Titles are an identification hint:
+another window with the exact same title is indistinguishable, and terminal
+title changes or multiplexers can prevent a match. Use a unique, stable title.
+Focus is a snapshot before delivery; changes after the query or while a desktop
+notification or sound is already being delivered cannot retract it. A changed
+window during confirmation is treated as unknown and permits delivery.
+
+Anti-spam uses a monotonic clock and independent keys for server, sender
+(case-insensitive) and event type (`mention`, `pv`, `notice`, `join`, `quit`).
+Channels share the sender/event cooldown within a server. The cooldown is
+reserved immediately before asynchronous delivery, so concurrent events cannot
+send duplicate notifications while a delivery callback is pending. Suppressed
+events play no sound and do not extend the interval. Failed delivery attempts
+still consume the cooldown. Disabling anti-spam permits every eligible event
+and clears its cache when the next event reaches delivery.
+
+Expired cooldown entries are removed on eligible events. Both the cooldown
+cache and pending focus queue are limited to 1024 entries. At capacity, the
+oldest cooldown entry is evicted; overflowing focus events proceed with unknown
+focus and still apply anti-spam. These bounds can allow additional notifications
+under extreme load. Reloading the script clears in-memory state.
+
+`/alert test` always bypasses focus and cooldown, without modifying their state.
+It still honors the configured delivery methods, duration and sound settings.
+
 ## Custom sounds
 
 To use a custom notification sound:
@@ -188,7 +254,7 @@ executable invocation. Custom sound file paths continue to support `~` expansion
 Maintainers can run only the delivery tests and the affected IRC regressions:
 
 ```bash
-uv run --with pytest python -m pytest -q tests/test_notification_delivery.py tests/test_irc_events.py
+uv run --with pytest python -m pytest -q tests/test_smart_notifications.py tests/test_notification_delivery.py tests/test_irc_events.py
 ```
 
 The process mocks follow the
@@ -220,10 +286,11 @@ No external web service is required.
 
 ## Development
 
-A basic syntax check can be run with:
+Maintainers run validations using uv. Agents must not execute tests, linters,
+compilation or syntax checks. To run the focused smart notification tests:
 
 ```bash
-python -m py_compile surtr_alert.py
+uv run --with pytest python -m pytest -q tests/test_smart_notifications.py
 ```
 
 Because the script depends on WeeChat's Python API, full behavior should be tested inside WeeChat.
