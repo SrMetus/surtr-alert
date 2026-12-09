@@ -13,6 +13,7 @@ import pytest
 @pytest.fixture
 def plugin(monkeypatch):
     api = Mock()
+    api.color.return_value = ""
     api.WEECHAT_RC_OK = 0
     api.WEECHAT_RC_ERROR = 1
     settings = {}
@@ -102,9 +103,9 @@ def emit(plugin, command, arguments="", *, sender="Friend", server="alpha",
 @pytest.mark.parametrize("tags", ["", "@time=2026-01-01T00:00:00Z "])
 @pytest.mark.parametrize("modern", [False, True])
 @pytest.mark.parametrize("target,title", [
-    ("#room", "📢 Mención en #room"),
-    ("&room", "📢 Mención en &room"),
-    ("MyNick", "💬 Mensaje privado"),
+    ("#room", "🔔 Mention in #room"),
+    ("&room", "🔔 Mention in &room"),
+    ("MyNick", "💬 Private message"),
 ])
 @pytest.mark.parametrize("message", ["MyNick", "hello there MyNick", ":MyNick"])
 def test_privmsg_classification_and_complete_body(
@@ -134,13 +135,13 @@ def test_single_word_without_trailing_colon(plugin, target):
 def test_server_specific_nicks_and_channel_types(plugin):
     emit(plugin, "PRIVMSG", "+room :OtherNick", server="beta")
     plugin.module.send_notification.assert_called_once_with(
-        "📢 Mención en +room", "Friend: OtherNick", "normal",
+        "🔔 Mention in +room", "Friend: OtherNick", "normal",
         event_type="mention", sender="Friend",
     )
     plugin.module.send_notification.reset_mock()
     emit(plugin, "PRIVMSG", "OtherNick :hello", server="beta")
     plugin.module.send_notification.assert_called_once_with(
-        "💬 Mensaje privado", "Friend: hello", "normal",
+        "💬 Private message", "Friend: hello", "normal",
         event_type="pv", sender="Friend",
     )
     plugin.module.send_notification.reset_mock()
@@ -175,8 +176,8 @@ def test_message_filters_and_self_echoes(plugin):
 
 
 @pytest.mark.parametrize("command,arguments,channel,title,body,urgency", [
-    ("NOTICE", "MyNick :hello", "", "📌 Notice", "Friend: hello", "low"),
-    ("NOTICE", "#room hello", "#room", "📌 Notice", "Friend: hello", "low"),
+    ("NOTICE", "MyNick :hello", "", "📣 Notice", "Friend: hello", "low"),
+    ("NOTICE", "#room hello", "#room", "📣 Notice", "Friend: hello", "low"),
 ])
 @pytest.mark.parametrize("tags", ["", "@time=2026-01-01T00:00:00Z "])
 def test_other_event_hooks_and_parsing(
@@ -242,15 +243,16 @@ def test_notification_delivery_has_no_undefined_variables(plugin, debug):
     plugin.settings["method.fallback"] = "terminal"
     plugin.original_send("Test", "private body", "critical")
     output = [call.args[1] for call in plugin.api.prnt.call_args_list]
-    assert output.count("🔔 Test: private body") == 1
-    assert not any("private body" in line for line in output if "🐛" in line)
+    assert output.count("Test: private body") == 1
+    assert not any("private body" in line for line in output
+                   if "[Surtr Alert debug]" in line)
     plugin.module.play_notification_sound.assert_called_once_with()
 
 
 def test_delivery_fallback_runs_once(plugin):
     plugin.module.find_program.return_value = None
     plugin.original_send("Test", "body")
-    plugin.api.prnt.assert_called_once_with("", "🔔 Test: body")
+    plugin.api.prnt.assert_called_once_with("", "Test: body")
     plugin.module.play_notification_sound.assert_called_once_with()
 
 
@@ -269,7 +271,8 @@ def test_registration_preserves_existing_options(plugin):
     plugin.api.hook_signal.reset_mock()
     plugin.module.init_plugin()
     assert plugin.settings["notify.pv"] == "off"
-    assert plugin.module.friends == {"friend"}
+    assert plugin.settings["friends.list"] == "Friend"
+    assert "friends.list.alpha" not in plugin.settings
     hooks = [call.args for call in plugin.api.hook_signal.call_args_list]
     assert ("*,irc_in_PRIVMSG", "on_privmsg", "") in hooks
     assert ("*,irc_in_NOTICE", "on_notice", "") in hooks

@@ -111,7 +111,7 @@ def test_empty_hook_releases_without_stuck_batch(smart):
     emit(smart)
     assert smart.module.focus_pending is None
     assert not smart.module.pending_processes
-    smart.api.prnt.assert_called_once_with("", "🔔 Title: Private body")
+    smart.api.prnt.assert_called_once_with("", "Title: Private body")
 
 
 def test_streamed_callbacks_and_concurrent_events_share_probe(smart):

@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 #
-# surtr_alert.py - Plugin de notificaciones para WeeChat (Linux nativo)
-# Versión: 2.1
-# Autor: Surtr
+# surtr_alert.py - Notification plugin for WeeChat (native Linux)
+# Version: 2.1
+# Author: Surtr
 #
-# Descripción:
-#   Notifica cuando te nombran, recibes PV, notice o se conecta un amigo.
-#   Usa el sistema de configuración nativo de WeeChat.
+# Description:
+#   Notify for mentions, private messages, notices and friend presence.
+#   Uses native WeeChat configuration.
 #
 
 import weechat
@@ -19,18 +19,18 @@ import json
 from pathlib import Path
 
 # ------------------------------------------------------------
-# CONSTANTES
+# CONSTANTS
 # ------------------------------------------------------------
 
 SCRIPT_NAME = "surtr_alert"
 SCRIPT_AUTHOR = "Sebastian Gaggero"
 SCRIPT_VERSION = "2.1"
 SCRIPT_LICENSE = "MIT"
-SCRIPT_DESC = "Notificaciones inteligentes para IRC"
+SCRIPT_DESC = "Smart IRC notifications"
 
-# Opciones de configuración (usando el sistema nativo de WeeChat)
+# Options stored in native WeeChat configuration
 OPTIONS = {
-    # Notificaciones
+    # Notifications
     "notify.mention": "on",
     "notify.pv": "on",
     "notify.notice": "on",
@@ -45,14 +45,14 @@ OPTIONS = {
     "antispam.enabled": "on",
     "antispam.cooldown": "5",
     
-    # Métodos
+    # Delivery methods
     "method.primary": "notify-send",  # terminal, notify-send, zenity, log
     "method.fallback": "terminal",
     
-    # Sonido
+    # Sound
     "sound.enabled": "on",
-    "sound.cmd": "",  # Auto-detectar si está vacío
-    "sound.file": "",  # Ruta opcional a un sonido personalizado
+    "sound.cmd": "",  # Auto-detect when empty
+    "sound.file": "",  # Optional custom sound file path
     
     "sound.pv": "",
     "sound.mention": "",
@@ -60,21 +60,19 @@ OPTIONS = {
     "sound.join": "",
     "sound.quit": "",
 
-    # Amigos (lista separada por comas)
-    "friends.list": "",
+    # Friend lists are configured only through friends.list.<server>.
     "presence.method": "auto",
     "presence.poll_interval": "30",
     
-    # Filtros
-    "filters.channels": "",  # Canales a monitorizar (vacío = todos)
+    # Filters
+    "filters.channels": "",  # Monitored channels (empty = all)
     "filters.ignore_nicks": "NickServ,ChanServ,MemoServ",
     
     # General
     "debug": "off",
 }
 
-# Variables globales
-friends = set()
+# Global variables
 ignore_nicks = set()
 monitored_channels = set()
 my_nick = ""
@@ -92,11 +90,11 @@ cooldown_cache = {}
 focus_pending = None
 
 # ------------------------------------------------------------
-# FUNCIONES DE UTILIDAD
+# UTILITY FUNCTIONS
 # ------------------------------------------------------------
 
 def get_config(key, default=None):
-    """Obtiene una opción de configuración de WeeChat."""
+    """Read a WeeChat configuration option."""
     option = f"plugins.var.python.{SCRIPT_NAME}.{key}"
     value = weechat.config_get(option)
     if value:
@@ -104,14 +102,295 @@ def get_config(key, default=None):
     return default
 
 def set_config(key, value):
-    """Establece una opción de configuración en WeeChat."""
+    """Set a WeeChat plugin option."""
     option = f"plugins.var.python.{SCRIPT_NAME}.{key}"
     weechat.config_set_plugin(key, value)
 
+
+# Exact obsolete keys only: never remove options using a prefix or wildcard.
+OBSOLETE_KEYWORD_OPTIONS = ("notify.keyword", "keywords.list", "sound.keyword")
+
+
+def initialize_configuration():
+    """Migrate before adding defaults, retaining unrecognized legacy values."""
+    if weechat.config_is_set_plugin("notify.private"):
+        legacy = get_config("notify.private", "")
+        if not weechat.config_is_set_plugin("notify.pv"):
+            if legacy.strip().lower() in ("on", "off"):
+                set_config("notify.pv", legacy.strip().lower())
+        if legacy.strip().lower() in ("on", "off"):
+            # Confirm the destination exists before removing the old key.
+            if weechat.config_is_set_plugin("notify.pv"):
+                weechat.config_unset_plugin("notify.private")
+    for key in OBSOLETE_KEYWORD_OPTIONS:
+        if weechat.config_is_set_plugin(key):
+            weechat.config_unset_plugin(key)
+    for key, default in OPTIONS.items():
+        if not weechat.config_is_set_plugin(key):
+            set_config(key, default)
+    if get_config("friends.list", "").strip():
+        ui_message(
+            "Legacy friends.list is preserved but inactive. Copy selected "
+            "friends manually with /alert friend add <nick> -server <server> "
+            "or /set plugins.var.python.surtr_alert.friends.list.<server> "
+            "<nick1,nick2>. Merge with existing server lists; unset the legacy "
+            "option only after checking every intended server.", "yellow"
+        )
+
+
+def dnd_status():
+    """Describe the effective mode with a local, human-readable deadline."""
+    if not dnd_active():
+        return "off"
+    value = get_config("dnd.until", "0").strip()
+    if not re.fullmatch(r"[0-9]{1,12}", value):
+        return "on (indefinite; invalid expiration setting)"
+    if not int(value):
+        return "on (indefinite)"
+    try:
+        expiration = time.strftime(
+            "%Y-%m-%d %H:%M:%S %Z", time.localtime(int(value))
+        )
+    except (ValueError, OverflowError, OSError):
+        return "on (expiration cannot be displayed in local time)"
+    return f"on (until {expiration})"
+
+
+def ui_text(value, color=""):
+    """Use native foreground colors and always restore the terminal theme."""
+    return (weechat.color(color) + str(value) + weechat.color("reset")
+            if color else str(value))
+
+
+UI_SECTION_ICONS = {
+    "SERVER": "🌐", "NOTIFICATIONS": "🔔", "DELIVERY": "📡",
+    "SOUND": "🔊", "FRIENDS": "👥", "FILTERS": "🔎",
+    "SMART SETTINGS": "⚙", "PRIVACY": "🔒", "COMMANDS": "📖",
+    "DEBUGGING": "🐛", "CONFIGURATION": "⚙",
+}
+
+
+def ui_heading(title):
+    section = title.split(" — ", 1)[0]
+    icon = UI_SECTION_ICONS.get(section, "🔔")
+    return ui_text(f"{icon} {title}", "bold")
+
+
+def ui_separator():
+    return ui_text("━" * 30, "cyan")
+
+
+def ui_notification_title(event, title):
+    """Decorate notification titles without terminal formatting codes."""
+    icon = {"pv": "💬", "mention": "🔔", "notice": "📣",
+            "join": "🟢", "quit": "🔴", "test": "🔔"}[event]
+    return f"{icon} {title}"
+
+
+def ui_brand():
+    return ui_heading(f"SURTR ALERT {SCRIPT_VERSION}")
+
+
+def ui_message(message, color=""):
+    weechat.prnt("", ui_text(message, color))
+
+
+def ui_state(value):
+    """Color states without changing their effective meaning or stored value."""
+    word = value.split(" ", 1)[0].lower()
+    color = {"on": "green", "online": "green", "off": "red",
+             "offline": "red", "unknown": "yellow"}.get(word, "yellow")
+    if "invalid" in value or "cannot" in value:
+        color = "yellow"
+    return ui_text(value, color)
+
+
+def ui_row(label, value):
+    # Bound padding so long configuration keys cannot widen every other row.
+    if len(label) > 18:
+        ui_message(f"  {label}:")
+        ui_message(f"    {value}")
+    else:
+        ui_message(f"  {label + ':':<19} {value}")
+
+
+COMMAND_HELP = """COMMANDS
+/alert - Current server summary
+/alert config - Detailed plugin settings for this buffer
+/alert help - Command reference (also /help alert)
+
+NOTIFICATIONS
+/alert on|off - Enable/disable all notification events
+/alert method terminal|notify-send|zenity|log - Primary delivery method
+/set plugins.var.python.surtr_alert.notify.pv off
+  Event keys: pv, mention, notice, join (online), quit (offline).
+
+FRIENDS
+/alert friend add|del <nick> [-server <server>] - Edit this server's list
+/alert friend list|status [-server <server>] - Presence and counts
+  Server defaults to the current buffer; outside IRC, -server is required.
+  Lists are independent. Legacy friends.list is inactive.
+
+SOUND
+/alert sound on|off - Enable/disable all sounds
+/alert soundfile <path|clear> - Set/clear the global sound file
+/set plugins.var.python.surtr_alert.sound.cmd paplay /path/default.oga
+/set plugins.var.python.surtr_alert.sound.pv /path/private.oga
+  sound.<event>: pv, mention, notice, join, quit; empty uses global sound.
+  Usable event files override sound.cmd and sound.file.
+
+FILTERS
+/alert ignore add|del <nick> - Edit ignored nicknames
+/alert ignore list - Show ignored nicknames
+/alert channel add|del <channel> - Edit monitored channels
+/alert channel list - Show monitored channels
+/alert channel clear - Monitor all channels
+
+PRIVACY
+/alert privacy on|off|status - Hide message content
+/alert dnd on|off|<minutes>|status - Suppress delivery; 1..10080 minutes
+  Timed DND shows local expiration; on without a duration is indefinite.
+
+DEBUGGING
+/alert debug on|off - Diagnostic messages without message content
+/alert test - Test delivery (respects DND)"""
+
+
+def command_help():
+    """Share the same categorized help in both WeeChat entry points."""
+    lines = [ui_brand(), ui_separator()]
+    lines.extend(ui_heading(line) if line.isupper() else line
+                 for line in COMMAND_HELP.splitlines() if line)
+    return "\n".join(lines)
+
+
+def display_status(buffer):
+    """Show a compact summary; /alert config provides additional details."""
+    ui_message(ui_brand())
+    ui_message(ui_separator())
+    server = weechat.buffer_get_string(buffer, "localvar_server") or ""
+    ui_message(ui_heading("SERVER"))
+    if server and valid_server(server):
+        ui_row("Network", server)
+        nick = get_current_nick(server)
+        ui_row("Nickname", nick or ui_text(
+            "unavailable (disconnected)", "yellow"))
+        tracker = FriendPresence(server)
+        ui_row("Tracked friends", len(tracker.names))
+    else:
+        ui_row("Network", ui_text("no IRC server context", "yellow"))
+        ui_row("Tracked friends", "not applicable")
+    ui_message(ui_heading("NOTIFICATIONS"))
+    for event, label in (("pv", "Private messages"), ("mention", "Mentions"),
+                         ("notice", "Notices"), ("join", "Friend online"),
+                         ("quit", "Friend offline")):
+        value = get_config("notify." + event, OPTIONS["notify." + event])
+        ui_row(label, ui_state("on" if value == "on" else "off"))
+    ui_message(ui_heading("DELIVERY"))
+    ui_row("Primary method", get_config("method.primary", "notify-send"))
+    ui_row("Sound", ui_state(
+        "on" if get_config("sound.enabled", "on") == "on" else "off"))
+    ui_row("Timeout", f"{notification_timeout()} ms")
+    ui_message(ui_heading("SMART SETTINGS"))
+    ui_row("Focus suppression", ui_state(
+        "on" if smart_enabled("focus.suppress") else "off"))
+    ui_row("Anti-spam", ui_state(
+        "on" if smart_enabled("antispam.enabled") else "off"))
+    ui_row("Cooldown", f"{cooldown_seconds()} seconds")
+    ui_row("Do not disturb", ui_state(dnd_status()))
+    ui_row("Privacy", ui_state("on" if privacy_enabled() else "off"))
+    ui_row("Debug", ui_state("on" if debug else "off"))
+
+
+def ui_duration(milliseconds):
+    """Format a duration for display without changing configuration values."""
+    parts = []
+    for size, unit in ((3600000, "hour"), (60000, "minute"),
+                       (1000, "second"), (1, "millisecond")):
+        count, milliseconds = divmod(milliseconds, size)
+        if count:
+            parts.append(f"{count} {unit}{'s' if count != 1 else ''}")
+    return " ".join(parts) or "0 seconds"
+
+
+def ui_sound_file(key, default):
+    """Show a filename only; native /set retains access to the full path."""
+    value = get_config(key, "").strip()
+    return os.path.basename(value) or default
+
+
+def display_configuration(buffer):
+    """Present known settings with readable labels and explicit scope."""
+    ui_message(ui_brand())
+    ui_message(ui_separator())
+    ui_message(ui_heading("CONFIGURATION — Global settings"))
+    ui_message(ui_heading("NOTIFICATIONS"))
+    events = (("pv", "Private messages"), ("mention", "Mentions"),
+              ("notice", "Notices"), ("join", "Friend online"),
+              ("quit", "Friend offline"))
+    for event, label in events:
+        value = get_config("notify." + event, OPTIONS["notify." + event])
+        ui_row(label, ui_state("on" if value == "on" else "off"))
+    ui_message(ui_heading("DELIVERY"))
+    ui_row("Primary method", get_config("method.primary", "notify-send")
+           or "No method selected")
+    ui_row("Fallback method", get_config("method.fallback", "terminal")
+           or "No fallback selected")
+    ui_row("Timeout", ui_duration(notification_timeout()))
+    ui_message(ui_heading("SOUND"))
+    ui_row("Sound", ui_state(
+        "on" if get_config("sound.enabled", "on") == "on" else "off"))
+    ui_row("Player", "Custom command (see /set)"
+           if get_config("sound.cmd", "").strip() else "Automatic")
+    ui_row("Default sound", ui_sound_file("sound.file", "Automatic"))
+    for event, label in events:
+        ui_row(label, ui_sound_file("sound." + event, "Default"))
+    ui_message(ui_heading("FILTERS"))
+    ui_row("Ignored nicknames", get_config("filters.ignore_nicks", "").strip()
+           or "None")
+    ui_row("Monitored channels", get_config("filters.channels", "").strip()
+           or "All channels")
+    ui_message(ui_heading("SMART SETTINGS"))
+    ui_row("Focus suppression", ui_state(
+        "on" if smart_enabled("focus.suppress") else "off"))
+    ui_row("Window title", focus_title())
+    ui_row("Anti-spam", ui_state(
+        "on" if smart_enabled("antispam.enabled") else "off"))
+    ui_row("Cooldown", ui_duration(cooldown_seconds() * 1000))
+    ui_row("Do not disturb", ui_state(dnd_status()))
+    ui_row("Privacy", ui_state("on" if privacy_enabled() else "off"))
+    ui_row("Debug", ui_state("on" if debug else "off"))
+    ui_message(ui_heading("FRIENDS"))
+    method = get_config("presence.method", "auto")
+    methods = {"auto": "Automatic", "monitor": "MONITOR", "ison": "ISON"}
+    ui_row("Global method", methods.get(method, "Automatic (default)"))
+    interval = get_config("presence.poll_interval", "30")
+    seconds = (int(interval) if re.fullmatch(r"[0-9]{1,5}", interval)
+               and 1 <= int(interval) <= 86400 else 30)
+    ui_row("Global interval", ui_duration(seconds * 1000))
+    server = weechat.buffer_get_string(buffer, "localvar_server") or ""
+    if server and valid_server(server):
+        ui_row("Server", server)
+        method = presence_option(server, "presence.method", "auto")
+        method_label = methods.get(method, "Automatic (default)")
+        if get_config(f"presence.method.{server}") is None:
+            method_label += " (global)"
+        ui_row("Server method", method_label)
+        interval_label = ui_duration(presence_interval(server) * 1000)
+        if get_config(f"presence.poll_interval.{server}") is None:
+            interval_label += " (global)"
+        ui_row("Server interval", interval_label)
+        ui_row("Tracked friends", len(FriendPresence(server).names))
+        ui_message("Friend lists are server-specific: /alert friend list")
+    else:
+        ui_message("Select an IRC buffer for server presence settings.", "yellow")
+    ui_message("Raw settings: /set plugins.var.python.surtr_alert.*")
+
+
 def debug_log(msg):
-    """Registra mensajes de depuración si debug está activado."""
+    """Print diagnostic messages when debugging is enabled."""
     if debug:
-        weechat.prnt("", f"🐛 [SurtrAlert] {msg}")
+        weechat.prnt("", f"[Surtr Alert debug] {msg}")
 
 def get_current_nick(server=""):
     """Return the current nick for the event's server, without a fallback."""
@@ -199,7 +478,7 @@ def customization_command(parts):
     if action not in ("on", "off", "status") and not (
             mode == "dnd" and 1 <= minutes <= 10080):
         usage = "on|off|1..10080|status" if mode == "dnd" else "on|off|status"
-        weechat.prnt("", f"Usage: /alert {mode} {usage}")
+        ui_message(f"Usage: /alert {mode} {usage}", "red")
         return
     if action != "status":
         if mode == "dnd":
@@ -209,12 +488,9 @@ def customization_command(parts):
         if action != "off":
             cancel_notifications()
     enabled = dnd_active() if mode == "dnd" else privacy_enabled()
-    suffix = ""
-    if mode == "dnd" and enabled:
-        deadline = get_config("dnd.until", "0")
-        suffix = (f" (expiration Unix timestamp: {deadline}; "
-                  "0 = indefinite)")
-    weechat.prnt("", f"{mode.upper()}: {'on' if enabled else 'off'}{suffix}")
+    status = dnd_status() if mode == "dnd" else ("on" if enabled else "off")
+    ui_row("🌙 Do not disturb" if mode == "dnd" else "🔒 Privacy",
+           ui_state(status))
 
 
 def sound_file_command(value):
@@ -419,7 +695,7 @@ def deliver_next(state):
     )
     if method == "terminal":
         try:
-            weechat.prnt("", f"🔔 {title}: {message}")
+            weechat.prnt("", f"{title}: {message}")
         except Exception:
             completion(weechat.WEECHAT_HOOK_PROCESS_ERROR, "")
         else:
@@ -605,7 +881,7 @@ def notify_event(server, sender, event_type, title, message, urgency="normal"):
     query_focus(focus_pending)
 
 # ------------------------------------------------------------
-# DETECCIÓN DE MENCIONES
+# MENTION DETECTION
 # ------------------------------------------------------------
 
 def is_mention(msg, server=""):
@@ -619,14 +895,14 @@ def is_mention(msg, server=""):
     nick = re.escape(nick)
     # Preserve the existing mention patterns, treating nicknames literally.
     patterns = [
-        rf'(?i)@{nick}\b',           # @Surtr
-        rf'(?i){nick}[:,!]\s*',      # Surtr: o Surtr, o Surtr!
-        rf'(?i)\b{nick}\b',          # Surtr como palabra completa
+        rf'(?i)@{nick}\b',           # @nick
+        rf'(?i){nick}[:,!]\s*',      # nick: or nick, or nick!
+        rf'(?i)\b{nick}\b',          # A complete nickname word
     ]
     
-    # Para nicks cortos (ej: "S") evitar falsos positivos
+    # Avoid false positives for short nicknames.
     if nick_length <= 2:
-        patterns = patterns[:2]  # Solo @nick y nick: / nick,
+        patterns = patterns[:2]  # Only @nick and nick: / nick,
     
     for pattern in patterns:
         if re.search(pattern, msg, re.IGNORECASE):
@@ -635,19 +911,19 @@ def is_mention(msg, server=""):
     return False
 
 def is_ignored(nick):
-    """Verifica si un nick está en la lista de ignorados."""
+    """Check whether a nickname is ignored."""
     global ignore_nicks
     return nick.lower() in ignore_nicks
 
 def is_monitored_channel(channel):
-    """Verifica si un canal está en la lista de monitorizados."""
+    """Check whether a channel is monitored."""
     global monitored_channels
     if not monitored_channels:
-        return True  # Si no hay filtro, monitorizar todos
+        return True  # Monitor all channels when no filter is set
     return channel.lower() in monitored_channels
 
 # ------------------------------------------------------------
-# HOOKS (MANEJADORES DE EVENTOS)
+# EVENT HOOKS
 # ------------------------------------------------------------
 
 def parse_event(signal, message, command):
@@ -695,7 +971,7 @@ def on_privmsg(data, signal, msg):
                 return weechat.WEECHAT_RC_OK
             if (get_config("notify.mention", "on") == "on"
                     and is_mention(message, server)):
-                title = f"📢 Mención en {target}"
+                title = ui_notification_title("mention", f"Mention in {target}")
                 event_type = "mention"
             else:
                 return weechat.WEECHAT_RC_OK
@@ -705,7 +981,7 @@ def on_privmsg(data, signal, msg):
             if (not nick or target.lower() != nick.lower()
                     or get_config("notify.pv", "on") != "on"):
                 return weechat.WEECHAT_RC_OK
-            title = "💬 Mensaje privado"
+            title = ui_notification_title("pv", "Private message")
             event_type = "pv"
             urgency = "normal"
 
@@ -735,9 +1011,12 @@ def on_notice(data, signal, msg):
         sender = parsed["nick"]
         notify_event(
             server, sender, "notice",
-            (f"📌 Notice in {target}" if privacy_enabled()
-             and weechat.info_get("irc_is_channel", f"{server},{target}") == "1"
-             else "📌 Notice"),
+            ui_notification_title(
+                "notice",
+                f"Notice in {target}" if privacy_enabled()
+                and weechat.info_get("irc_is_channel", f"{server},{target}") == "1"
+                else "Notice",
+            ),
             f"{sender}: {message[:80]}{'...' if len(message) > 80 else ''}",
             "low",
         )
@@ -771,7 +1050,9 @@ def valid_friend(server, nick):
 
 
 def presence_option(server, key, default):
-    """A server override replaces the global value, including empty lists."""
+    """Friend lists are isolated; presence tuning may inherit defaults."""
+    if key == "friends.list":
+        return get_config(f"{key}.{server}", "")
     return get_config(f"{key}.{server}", get_config(key, default))
 
 
@@ -885,7 +1166,9 @@ class FriendPresence:
         name = self.names[key]
         notify_event(
             self.server, key, "join" if online else "quit",
-            "👋 Friend online" if online else "👋 Friend offline",
+            ui_notification_title(
+                "join" if online else "quit",
+                "Friend online" if online else "Friend offline"),
             f"{name} is {status} on {self.server}",
             "normal" if online else "low",
         )
@@ -963,8 +1246,8 @@ class FriendPresence:
             self.queue.clear()
         else:
             self.monitor_failed = True
-        weechat.prnt("", f"Surtr Alert: {self.server} {kind} unavailable; "
-                     "presence retained, reconnect to retry.")
+        ui_message(f"Surtr Alert: {self.server} {kind} unavailable; "
+                   "presence retained, reconnect to retry.", "yellow")
 
     def accept_list(self, members):
         self.monitor_members = {self.fold(nick) for nick in members}
@@ -1125,40 +1408,59 @@ def presence_timer_cb(data, remaining_calls):
 
 
 def friend_command(buffer, arguments):
-    """Select an explicit server, buffer server, or legacy global list."""
-    global friends
+    """Select an explicit server or the current buffer's IRC server."""
     parts = arguments.split()
     action = parts.pop(0).lower() if parts else "list"
     server = weechat.buffer_get_string(buffer, "localvar_server") or ""
     if "-server" in parts:
         index = parts.index("-server")
         if index + 1 >= len(parts):
-            weechat.prnt("", "Usage: /alert amigo add|del <nick> [-server <server>]")
+            ui_message("Usage: /alert friend add|del <nick> [-server <server>]", "red")
             return
         server = parts[index + 1]
         del parts[index:index + 2]
     if ((server and not valid_server(server))
             or action not in ("add", "del", "list", "status")):
-        weechat.prnt("", "Invalid server or friend action")
+        ui_message("Invalid server or friend action", "red")
         return
-    key = f"friends.list.{server}" if server else "friends.list"
+    if not server:
+        ui_message("No IRC server context; use -server <server>.", "yellow")
+        return
+    key = f"friends.list.{server}"
     tracker = presence_servers.get(server)
     if tracker:
         tracker.refresh()
     # Disconnected servers still use their last advertised CASEMAPPING.
-    comparison = tracker or (FriendPresence(server) if server else None)
-    fold = comparison.fold if comparison else str.lower
-    value = (presence_option(server, "friends.list", "")
-             if server else get_config(key, ""))
+    comparison = tracker or FriendPresence(server)
+    fold = comparison.fold
+    value = get_config(key, "")
     names = {fold(nick.strip()): nick.strip()
              for nick in value.split(",") if nick.strip()}
     if action in ("list", "status") and not parts:
-        for nick in names.values():
+        ui_message(ui_heading(f"FRIENDS — {server}"))
+        ui_message(ui_separator())
+        counts = {"online": 0, "offline": 0, "unknown": 0}
+        width = min(16, max((len(nick) for nick in names.values()), default=0))
+        for nick in sorted(names.values(), key=fold):
             status = (tracker.states.get(fold(nick), "unknown")
                       if tracker else "unknown")
-            weechat.prnt("", f"{server or 'global'}: {nick} ({status})")
+            counts[status] += 1
+            color = {"online": "green", "offline": "red",
+                     "unknown": "yellow"}[status]
+            dot = ui_text("●", color)
+            label = ui_state(status.capitalize())
+            if len(nick) > 16:
+                ui_message(f"{dot} {nick}")
+                ui_message(f"    {label}")
+            else:
+                ui_message(f"{dot} {nick:<{width}}  {label}")
         if not names:
-            weechat.prnt("", f"{server or 'global'}: no friends")
+            ui_message("No friends configured for this server.", "yellow")
+        ui_message(ui_separator())
+        ui_row("Total", len(names))
+        colors = {"online": "green", "offline": "red", "unknown": "yellow"}
+        for status, count in counts.items():
+            ui_row(status.capitalize(), ui_text(count, colors[status]))
     elif (action in ("add", "del") and len(parts) == 1
           and valid_friend(server, parts[0])):
         nick = parts[0]
@@ -1167,60 +1469,53 @@ def friend_command(buffer, arguments):
         else:
             names.pop(fold(nick), None)
         set_config(key, ",".join(sorted(names.values())))
-        if not server:
-            friends = {nick.lower() for nick in names.values()}
-        for current in presence_servers.values():
-            current.refresh()
-        weechat.prnt("", f"Friends updated: {server or 'global'}")
+        if tracker:
+            tracker.refresh()
+        weechat.prnt("", f"👥 Friends updated: {server}")
     else:
-        weechat.prnt("", "Usage: /alert amigo add|del <nick> [-server <server>] "
-                     "or /alert amigo list|status [-server <server>]")
+        ui_message("Usage: /alert friend add|del <nick> [-server <server>] "
+                   "or /alert friend list|status [-server <server>]", "red")
 
 
 # ------------------------------------------------------------
-# COMANDOS
+# COMMANDS
 # ------------------------------------------------------------
 
 def cmd_alert(data, buffer, args):
-    """Comando /alert para gestión del plugin."""
-    global friends, ignore_nicks, monitored_channels, debug
+    """Manage the plugin through /alert."""
+    global ignore_nicks, monitored_channels, debug
     
     if not args:
-        # Mostrar estado
-        weechat.prnt("", "🔔 SURTR ALERT v2.1")
-        weechat.prnt("", "━" * 50)
-        weechat.prnt("", f"📋 Nick actual: {get_current_nick()}")
-        weechat.prnt("", f"👥 Amigos: {', '.join(friends) if friends else '(ninguno)'}")
-        weechat.prnt("", f"🚫 Ignorados: {', '.join(ignore_nicks) if ignore_nicks else '(ninguno)'}")
-        weechat.prnt("", f"📺 Canales monitorizados: {', '.join(monitored_channels) if monitored_channels else '(todos)'}")
-        weechat.prnt("", f"🔊 Sonido: {get_config('sound.enabled', 'on')}")
-        weechat.prnt("", f"📡 Método: {get_config('method.primary', 'notify-send')}")
-        weechat.prnt("", f"🐛 Debug: {'on' if debug else 'off'}")
+        display_status(buffer)
         return weechat.WEECHAT_RC_OK
     
     args_parts = args.split(" ", 2)
     cmd = args_parts[0].lower()
     
+    if cmd == "config":
+        display_configuration(buffer)
+        return weechat.WEECHAT_RC_OK
+
     if cmd in ("dnd", "privacy"):
         customization_command(args.split())
         return weechat.WEECHAT_RC_OK
 
-    # Comando: /alert debug on|off
+    # Command: /alert debug on|off
     if cmd == "debug":
         if len(args_parts) > 1:
             debug = args_parts[1].lower() == "on"
             set_config("debug", "on" if debug else "off")
-            weechat.prnt("", f"🐛 Debug: {'ON' if debug else 'OFF'}")
+            ui_row("🐛 Debug", ui_state("on" if debug else "off"))
         return weechat.WEECHAT_RC_OK
     
-    if cmd == "amigo":
+    if cmd == "friend":
         friend_command(buffer, args.partition(" ")[2])
         return weechat.WEECHAT_RC_OK
 
-    # Comando: /alert ignore add|del|list
+    # Command: /alert ignore add|del|list
     if cmd == "ignore":
         if len(args_parts) < 3:
-            weechat.prnt("", "🚫 Ignorados: " + ", ".join(ignore_nicks) if ignore_nicks else "(ninguno)")
+            ui_row("Ignored nicknames", ", ".join(sorted(ignore_nicks)) or "(none)")
             return weechat.WEECHAT_RC_OK
         
         action = args_parts[1].lower()
@@ -1229,20 +1524,25 @@ def cmd_alert(data, buffer, args):
         if action == "add":
             ignore_nicks.add(nick_ignore)
             set_config("filters.ignore_nicks", ",".join(ignore_nicks))
-            weechat.prnt("", f"✅ Ignorado añadido: {nick_ignore}")
+            weechat.prnt("", f"🔎 Ignored nickname added: {nick_ignore}")
         elif action == "del":
             if nick_ignore in ignore_nicks:
                 ignore_nicks.remove(nick_ignore)
                 set_config("filters.ignore_nicks", ",".join(ignore_nicks))
-                weechat.prnt("", f"✅ Ignorado eliminado: {nick_ignore}")
+                weechat.prnt("", f"🔎 Ignored nickname removed: {nick_ignore}")
             else:
-                weechat.prnt("", f"⚠️ {nick_ignore} no está en la lista")
+                ui_message(f"{nick_ignore} is not in the ignored list", "yellow")
         return weechat.WEECHAT_RC_OK
     
-    # Comando: /alert channel add|del|list
+    # Command: /alert channel add|del|list
     if cmd == "channel":
+        if args.split()[1:] == ["clear"]:
+            monitored_channels.clear()
+            set_config("filters.channels", "")
+            weechat.prnt("", "🔎 All channel filters cleared")
+            return weechat.WEECHAT_RC_OK
         if len(args_parts) < 3:
-            weechat.prnt("", "📺 Canales monitorizados: " + ", ".join(monitored_channels) if monitored_channels else "(todos)")
+            ui_row("Monitored channels", ", ".join(sorted(monitored_channels)) or "(all)")
             return weechat.WEECHAT_RC_OK
         
         action = args_parts[1].lower()
@@ -1253,133 +1553,113 @@ def cmd_alert(data, buffer, args):
         if action == "add":
             monitored_channels.add(channel)
             set_config("filters.channels", ",".join(monitored_channels))
-            weechat.prnt("", f"✅ Canal añadido: {channel}")
+            weechat.prnt("", f"🔎 Monitored channel added: {channel}")
         elif action == "del":
             if channel in monitored_channels:
                 monitored_channels.remove(channel)
                 set_config("filters.channels", ",".join(monitored_channels))
-                weechat.prnt("", f"✅ Canal eliminado: {channel}")
+                weechat.prnt("", f"🔎 Monitored channel removed: {channel}")
             else:
-                weechat.prnt("", f"⚠️ {channel} no está en la lista")
+                ui_message(f"{channel} is not in the monitored list", "yellow")
         elif action == "clear":
             monitored_channels.clear()
             set_config("filters.channels", "")
-            weechat.prnt("", "✅ Todos los canales eliminados (monitorizará todos)")
+            weechat.prnt("", "🔎 All channel filters cleared")
         return weechat.WEECHAT_RC_OK
     
-    # Comando: /alert method <method>
+    # Command: /alert method <method>
     if cmd == "method":
         if len(args_parts) > 1:
             method = args_parts[1].lower()
             valid_methods = ["terminal", "notify-send", "zenity", "log"]
             if method in valid_methods:
                 set_config("method.primary", method)
-                weechat.prnt("", f"✅ Método cambiado a: {method}")
+                weechat.prnt("", f"📡 Primary method: {method}")
             else:
-                weechat.prnt("", f"⚠️ Métodos válidos: {', '.join(valid_methods)}")
+                ui_message(f"Valid methods: {', '.join(valid_methods)}", "red")
         return weechat.WEECHAT_RC_OK
     
-    # Comando: /alert sound on|off
+    # Command: /alert sound on|off
     if cmd == "sound":
         if len(args_parts) > 1:
             state = args_parts[1].lower()
             if state in ["on", "off"]:
                 set_config("sound.enabled", state)
-                weechat.prnt("", f"🔊 Sonido: {state}")
+                ui_row("🔊 Sound", ui_state(state))
             else:
-                weechat.prnt("", "⚠️ Usa 'on' o 'off'")
+                ui_message("Use 'on' or 'off'", "red")
         return weechat.WEECHAT_RC_OK
 
-    # Comando: /alert soundfile <ruta|clear>
+    # Command: /alert soundfile <path|clear>
     if cmd == "soundfile":
         if len(args_parts) > 1:
-            value = args_parts[1].strip()
+            value = args.partition(" ")[2].strip()
             if value.lower() == "clear":
                 value = ""
             set_config("sound.file", value)
             weechat.prnt(
                 "",
-                f"🔊 Archivo de sonido: {value if value else '(automático)'}"
+                f"🔊 Sound file: {value if value else '(automatic)'}"
             )
         else:
             current = get_config("sound.file", "")
             weechat.prnt(
                 "",
-                f"🔊 Archivo de sonido: {current if current else '(automático)'}"
+                f"🔊 Sound file: {current if current else '(automatic)'}"
             )
         return weechat.WEECHAT_RC_OK
     
-    # Comando: /alert on|off (todo)
+    # Command: /alert on|off (all)
     if cmd == "on" or cmd == "off":
         state = "on" if cmd == "on" else "off"
         for opt in ["notify.mention", "notify.pv", "notify.notice", "notify.join", "notify.quit"]:
             set_config(opt, state)
-        weechat.prnt("", f"🔔 Todas las notificaciones: {state}")
+        ui_row("🔔 Notifications", ui_state(state))
         return weechat.WEECHAT_RC_OK
     if cmd == "test":
         send_notification(
-            "🧪 SURTR TEST",
-            "La notificación funciona correctamente",
+            ui_notification_title("test", "Surtr Alert test"),
+            "Notification delivery test",
             "normal"
         )
         return weechat.WEECHAT_RC_OK
     
-    weechat.prnt("", "  /alert dnd on|off|<minutes>|status")
-    weechat.prnt("", "  /alert privacy on|off|status")
+    if cmd != "help":
+        ui_message("Unknown command. Use /alert help.", "red")
+        return weechat.WEECHAT_RC_OK
+    for line in command_help().splitlines():
+        weechat.prnt("", line)
 
-    # Ayuda
-    weechat.prnt("", "📚 SURTR ALERT - Comandos:")
-    weechat.prnt("", "  /alert                   - Muestra estado")
-    weechat.prnt("", "  /alert on|off            - Activa/desactiva todo")
-    weechat.prnt("", "  /alert debug on|off      - Modo depuración")
-    weechat.prnt("", "  /alert method <m>        - terminal|notify-send|zenity|log")
-    weechat.prnt("", "  /alert sound on|off      - Activa/desactiva sonido")
-    weechat.prnt("", "  /alert soundfile <ruta|clear> - Sonido personalizado")
-    weechat.prnt("", "  /alert amigo add|del <n> [-server <server>]")
-    weechat.prnt("", "  /alert ignore add|del <n>- Gestiona ignorados")
-    weechat.prnt("", "  /alert channel add|del <c>- Gestiona canales")
-    weechat.prnt("", "  /alert test         - Probar notificación")
-    
     return weechat.WEECHAT_RC_OK
 
 # ------------------------------------------------------------
-# INICIALIZACIÓN
+# INITIALIZATION
 # ------------------------------------------------------------
 
 def init_plugin():
-    """Inicializa el plugin."""
-    global friends, ignore_nicks, monitored_channels, debug
+    """Initialize the plugin."""
+    global ignore_nicks, monitored_channels, debug
     
-    # Registrar el plugin
+    # Register the plugin
     if not weechat.register(SCRIPT_NAME, SCRIPT_AUTHOR, SCRIPT_VERSION,
                             SCRIPT_LICENSE, SCRIPT_DESC, "", ""):
         return weechat.WEECHAT_RC_ERROR
     
-    # Registrar opciones de configuración
-    for key, default_value in OPTIONS.items():
-        option_name = f"plugins.var.python.{SCRIPT_NAME}.{key}"
-        if not weechat.config_is_set_plugin(key):
-            weechat.config_set_plugin(key, default_value)
-    
-    # Cargar configuración
+    initialize_configuration()
+
+    # Load runtime settings.
+    # Load configuration
     debug = get_config("debug", "off") == "on"
     
-    # Cargar amigos
-    friends_str = get_config("friends.list", "")
-    friends = set([n.strip().lower() for n in friends_str.split(",") if n.strip()])
-    
-    # Cargar ignorados
+    # Load ignored nicknames
     ignore_str = get_config("filters.ignore_nicks", "NickServ,ChanServ,MemoServ")
     ignore_nicks = set([n.strip().lower() for n in ignore_str.split(",") if n.strip()])
     
-    # Cargar canales monitorizados
+    # Load monitored channels
     channels_str = get_config("filters.channels", "")
     monitored_channels = set([n.strip().lower() for n in channels_str.split(",") if n.strip()])
     
-    # Obtener nick actual
-    get_current_nick()
-    
-    # Registrar hooks
+    # Register hooks
     weechat.hook_signal("*,irc_in_PRIVMSG", "on_privmsg", "")
     weechat.hook_signal("*,irc_in_NOTICE", "on_notice", "")
     for command in ("730", "731", "734", "QUIT", "NICK"):
@@ -1398,46 +1678,34 @@ def init_plugin():
         f"plugins.var.python.{SCRIPT_NAME}.*", "customization_config_cb", ""
     )
     
-    # Registrar comando
+    # Register command
     weechat.hook_command(
         "alert",
-        "Surtr Alert - Notificaciones inteligentes para IRC",
-        "[on|off|debug|method|sound|soundfile|amigo|ignore|channel|test|dnd|privacy]",
-        "  /alert dnd on|off|<minutes>|status - Do not disturb\n"
-        "  /alert privacy on|off|status - Hide message content\n"
-        "  /alert              - Muestra estado\n"
-        "  /alert on|off       - Activa/desactiva todo\n"
-        "  /alert debug on|off - Modo depuración\n"
-        "  /alert method <m>   - Método: terminal|notify-send|zenity|log\n"
-        "  /alert sound on|off - Sonido\n"
-"  /alert soundfile <ruta|clear> - Sonido personalizado\n"
-        "  /alert amigo add|del <nick> [-server <server>]; list|status\n"
-        "  /alert ignore add|del <nick> - Gestiona ignorados\n"
-        "  /alert channel add|del <canal> - Gestiona canales",
+        "Surtr Alert - IRC notifications",
+        "[help|config|on|off|debug|method|sound|soundfile|friend|ignore|channel|test|dnd|privacy]",
+        command_help(),
         "",
         "cmd_alert",
         ""
     )
     
-    # Mensaje de inicio
-    weechat.prnt("", "🔔 SURTR ALERT v2.1 cargado")
-    weechat.prnt("", f"📋 Nick: {my_nick}")
-    weechat.prnt("", f"👥 Amigos: {len(friends)}")
-    weechat.prnt("", f"📺 Canales monitorizados: {'todos' if not monitored_channels else len(monitored_channels)}")
-    weechat.prnt("", "📚 Usa /alert para configurar")
-    weechat.prnt("", "🐛 Usa /alert debug on para depuración")
-    
-    # Detectar sistema de sonido
+    # Detect audio player
     sound_system = detect_sound_system()
+    ui_message(ui_brand())
+    ui_message(ui_separator())
+    ui_message("✓ Successfully loaded", "green")
+    ui_message(f"🔊 Audio player: {sound_system or 'None detected'}")
+    ui_message("📖 Commands: /alert help")
+    ui_message(ui_separator())
     if sound_system:
-        debug_log(f"Sistema de sonido detectado: {sound_system}")
+        debug_log(f"Audio player detected: {sound_system}")
     else:
-        debug_log("No se detectó sistema de sonido")
+        debug_log("No audio player detected")
     
     return weechat.WEECHAT_RC_OK
 
 # ------------------------------------------------------------
-# PUNTO DE ENTRADA
+# ENTRY POINT
 # ------------------------------------------------------------
 
 if __name__ == "__main__":

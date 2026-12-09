@@ -12,6 +12,7 @@ import pytest
 @pytest.fixture
 def delivery(monkeypatch):
     api = Mock()
+    api.color.return_value = ""
     api.WEECHAT_RC_OK = 0
     api.WEECHAT_HOOK_PROCESS_RUNNING = -1
     api.WEECHAT_HOOK_PROCESS_ERROR = -2
@@ -88,7 +89,7 @@ def test_failure_timeout_and_missing_process_use_fallback_once(delivery, code):
     d.module.send_notification("Title", "Body")
     d.result(0, code, err="private process details")
     d.result(0, code)
-    d.api.prnt.assert_called_once_with("", "🔔 Title: Body")
+    d.api.prnt.assert_called_once_with("", "Title: Body")
     assert len(d.jobs) == 2
     d.result(1, -2)
     assert not d.module.pending_processes
@@ -106,7 +107,7 @@ def test_launch_failures(delivery, failure):
     else:
         d.api.hook_process_hashtable.side_effect = RuntimeError("failed")
     d.module.send_notification("Title", "Body")
-    d.api.prnt.assert_called_once_with("", "🔔 Title: Body")
+    d.api.prnt.assert_called_once_with("", "Title: Body")
     assert not d.module.pending_processes
 
 
@@ -169,7 +170,7 @@ def test_zenity_process_timeout_is_a_failure(delivery):
     delivery.settings["sound.enabled"] = "off"
     delivery.module.send_notification("Title", "Body")
     delivery.result(0, -2)
-    delivery.api.prnt.assert_called_once_with("", "🔔 Title: Body")
+    delivery.api.prnt.assert_called_once_with("", "Title: Body")
 
 
 def test_executable_detection_caches_successes_and_misses(delivery):
@@ -227,7 +228,7 @@ def test_audio_failure_does_not_restart_notification(delivery):
     delivery.result(0, -2)
     delivery.result(0, -2)
     assert len(delivery.jobs) == 1
-    delivery.api.prnt.assert_called_once_with("", "🔔 Title: Body")
+    delivery.api.prnt.assert_called_once_with("", "Title: Body")
 
 
 def test_missing_audio_program_is_cached_without_retry(delivery):
@@ -298,7 +299,7 @@ def test_log_write_failure_uses_fallback(delivery, tmp_path, monkeypatch):
     status = d.module.write_notification_log(d.jobs[0][4])
     assert status == "error"
     d.result(0, 0, status)
-    d.api.prnt.assert_called_once_with("", "🔔 Title: Body")
+    d.api.prnt.assert_called_once_with("", "Title: Body")
 
 
 def test_debug_does_not_expose_process_output(delivery):
