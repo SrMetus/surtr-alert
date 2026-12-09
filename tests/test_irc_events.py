@@ -116,6 +116,8 @@ def test_privmsg_classification_and_complete_body(
     urgency = "normal"
     plugin.module.send_notification.assert_called_once_with(
         title, f"Friend: {message}", urgency,
+        event_type="mention" if target.startswith(("#", "&")) else "pv",
+        sender="Friend",
     )
     plugin.api.info_get_hashtable.assert_called_once_with(
         "irc_message_parse", {"message": raw, "server": "alpha"},
@@ -133,11 +135,13 @@ def test_server_specific_nicks_and_channel_types(plugin):
     emit(plugin, "PRIVMSG", "+room :OtherNick", server="beta")
     plugin.module.send_notification.assert_called_once_with(
         "📢 Mención en +room", "Friend: OtherNick", "normal",
+        event_type="mention", sender="Friend",
     )
     plugin.module.send_notification.reset_mock()
     emit(plugin, "PRIVMSG", "OtherNick :hello", server="beta")
     plugin.module.send_notification.assert_called_once_with(
         "💬 Mensaje privado", "Friend: hello", "normal",
+        event_type="pv", sender="Friend",
     )
     plugin.module.send_notification.reset_mock()
     emit(plugin, "PRIVMSG", "#room :OtherNick", server="alpha")
@@ -180,7 +184,9 @@ def test_other_event_hooks_and_parsing(
     plugin.module.friends = {"friend"}
     plugin.settings["notify.quit"] = "on"
     raw = emit(plugin, command, arguments, channel=channel, tags=tags)
-    plugin.module.send_notification.assert_called_once_with(title, body, urgency)
+    plugin.module.send_notification.assert_called_once_with(
+        title, body, urgency, event_type="notice", sender="Friend",
+    )
     plugin.api.info_get_hashtable.assert_called_once_with(
         "irc_message_parse", {"message": raw, "server": "alpha"},
     )

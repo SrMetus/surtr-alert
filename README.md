@@ -403,3 +403,77 @@ Because the script depends on WeeChat's Python API, full behavior should be test
 ## License
 
 MIT License. See [LICENSE](LICENSE).
+
+### Advanced notification customization
+
+All settings below use the `plugins.var.python.surtr_alert.` prefix. Existing
+settings are preserved; no configuration migration is required.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `sound.pv` | empty | Private message sound file |
+| `sound.mention` | empty | Nickname mention sound file |
+| `sound.notice` | empty | Notice sound file |
+| `sound.join` | empty | Friend connection sound file |
+| `sound.quit` | empty | Friend disconnection sound file |
+| `dnd.enabled` | `off` | Suppress all notification delivery and sounds |
+| `dnd.until` | `0` | Unix expiration timestamp in seconds; `0` means indefinite |
+| `privacy.enabled` | `off` | Hide message content in all delivery methods |
+
+Event sound files take precedence over the global sound configuration. An empty,
+invalid, unreadable or unavailable event file falls back to the existing
+`sound.cmd`, then `sound.file`/automatic selection behavior. A configured
+`sound.cmd` retains its existing precedence and validation. File playback tries
+`ffplay`, `paplay`, `aplay`, then `canberra-gtk-play`. Paths may contain spaces
+and expand `~`; they must identify readable regular files. Arguments are passed
+literally without a shell. All sounds remain asynchronous and respect
+`sound.enabled`. File format support depends on the selected player; playback
+failures do not retry another sound.
+
+```text
+/set plugins.var.python.surtr_alert.sound.pv "/home/user/sounds/private message.oga"
+/set plugins.var.python.surtr_alert.sound.mention "/home/user/sounds/mention.wav"
+```
+
+```text
+/alert dnd on
+/alert dnd off
+/alert dnd 30
+/alert dnd status
+/alert privacy on
+/alert privacy off
+/alert privacy status
+```
+
+DND supports indefinite activation or an integer duration of 1–10080 minutes
+(up to seven days). Invalid commands leave settings unchanged. Timed DND uses
+an absolute wall-clock deadline, checked every second and before delivery, so
+it survives script reloads and expires while idle. System clock adjustments
+can change its effective duration. Modes use native WeeChat plugin settings;
+normal WeeChat configuration saving applies across application restarts.
+Malformed DND booleans enable suppression; malformed deadlines keep it active
+indefinitely until corrected or disabled. Friend tracking, presence revisions,
+and polling continue while notifications are suppressed. `/alert test` also
+respects DND, and suppressed events are not replayed or added to cooldown.
+
+Privacy replaces private message, mention and notice content with
+`[content hidden]`, preserving the sender and event title, including channel
+context where applicable. Terminal delivery, desktop notifications, Zenity,
+log files and fallbacks all receive the protected text. Process output and
+message bodies are never included in debug output. Friend presence alerts keep
+their status information. Malformed privacy booleans enable protection.
+
+Enabling either mode, through commands or `/set`, discards queued focus checks
+and cancels pending notification/sound process hooks. Stale callbacks cannot
+resume fallback delivery after the mode is disabled. Privacy therefore drops
+pending alerts when enabled. Cancellation cannot retract desktop notifications
+already accepted by the desktop service, audio already played, or log entries
+already written by a worker. Existing logs and WeeChat's own message buffers or
+logging are outside this plugin's privacy protection.
+
+Targeted maintainer validation (not run by the implementation agent):
+
+```sh
+uv run --with pytest pytest tests/test_notification_customization.py
+uv run --with pytest pytest tests/test_notification_customization.py tests/test_notification_delivery.py tests/test_smart_notifications.py tests/test_irc_events.py tests/test_friend_presence.py
+```

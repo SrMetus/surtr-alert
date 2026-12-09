@@ -36,6 +36,9 @@ OPTIONS = {
     "notify.notice": "on",
     "notify.join": "on",
     "notify.quit": "off",
+    "dnd.enabled": "off",
+    "dnd.until": "0",
+    "privacy.enabled": "off",
     "notification.timeout": "5000",  # Desktop expiration in milliseconds
     "focus.suppress": "on",
     "focus.window_title": "weechat",
@@ -51,6 +54,12 @@ OPTIONS = {
     "sound.cmd": "",  # Auto-detectar si está vacío
     "sound.file": "",  # Ruta opcional a un sonido personalizado
     
+    "sound.pv": "",
+    "sound.mention": "",
+    "sound.notice": "",
+    "sound.join": "",
+    "sound.quit": "",
+
     # Amigos (lista separada por comas)
     "friends.list": "",
     "presence.method": "auto",
@@ -127,8 +136,114 @@ def detect_sound_system():
     return None
 
 
-def get_sound_command():
+def privacy_enabled():
+    """Fail closed for malformed privacy settings."""
+    return get_config("privacy.enabled", "off").strip().lower() != "off"
+
+
+def private_body(message, sender="", event_type=""):
+    """Keep metadata separate from untrusted content on every delivery path."""
+    if privacy_enabled() and event_type not in ("join", "quit"):
+        return f"{sender}: [content hidden]" if sender else "[content hidden]"
+    return message
+
+
+def cancel_notifications():
+    """Discard focus and delivery work without changing friend presence."""
+    global focus_pending
+    focus_pending = None
+    jobs = list(pending_processes.values())
+    pending_processes.clear()
+    for job in jobs:
+        if job.get("hook"):
+            weechat.unhook(job["hook"])
+
+
+def dnd_active():
+    """Read persisted wall-clock expiration; malformed settings fail closed."""
+    if get_config("dnd.enabled", "off").strip().lower() == "off":
+        return False
+    value = get_config("dnd.until", "0").strip()
+    if not re.fullmatch(r"[0-9]{1,12}", value):
+        return True
+    deadline = int(value)
+    if deadline and time.time() >= deadline:
+        set_config("dnd.enabled", "off")
+        set_config("dnd.until", "0")
+        return False
+    return True
+
+
+def customization_config_cb(data, option, value):
+    """Cancel queued work even when modes are changed directly with /set."""
+    key = option.removeprefix(f"plugins.var.python.{SCRIPT_NAME}.")
+    if ((key in ("dnd.enabled", "dnd.until") and dnd_active())
+            or (key == "privacy.enabled" and privacy_enabled())):
+        cancel_notifications()
+    return weechat.WEECHAT_RC_OK
+
+
+def customization_timer_cb(data, remaining_calls):
+    """Expire timed DND without blocking or disturbing presence polling."""
+    if dnd_active():
+        cancel_notifications()
+    return weechat.WEECHAT_RC_OK
+
+
+def customization_command(parts):
+    """Validate mode commands before changing any persisted setting."""
+    mode = parts[0].lower()
+    action = parts[1].lower() if len(parts) == 2 else ""
+    minutes = (int(action) if re.fullmatch(r"[0-9]{1,5}", action)
+               else 0)
+    if action not in ("on", "off", "status") and not (
+            mode == "dnd" and 1 <= minutes <= 10080):
+        usage = "on|off|1..10080|status" if mode == "dnd" else "on|off|status"
+        weechat.prnt("", f"Usage: /alert {mode} {usage}")
+        return
+    if action != "status":
+        if mode == "dnd":
+            deadline = str(int(time.time()) + minutes * 60) if minutes else "0"
+            set_config("dnd.until", deadline)
+        set_config(f"{mode}.enabled", "off" if action == "off" else "on")
+        if action != "off":
+            cancel_notifications()
+    enabled = dnd_active() if mode == "dnd" else privacy_enabled()
+    suffix = ""
+    if mode == "dnd" and enabled:
+        deadline = get_config("dnd.until", "0")
+        suffix = (f" (expiration Unix timestamp: {deadline}; "
+                  "0 = indefinite)")
+    weechat.prnt("", f"{mode.upper()}: {'on' if enabled else 'off'}{suffix}")
+
+
+def sound_file_command(value):
+    """Validate a regular readable file and pass its absolute path literally."""
+    if not value or any(ord(char) < 32 for char in value):
+        return []
+    try:
+        filename = os.path.abspath(os.path.expanduser(value))
+        if not os.path.isfile(filename) or not os.access(filename, os.R_OK):
+            return []
+    except (OSError, ValueError):
+        return []
+    for player, flags in (
+        ("ffplay", ["-nodisp", "-autoexit", "-loglevel", "quiet"]),
+        ("paplay", []), ("aplay", []), ("canberra-gtk-play", ["-f"]),
+    ):
+        if find_program(player):
+            return [player, *flags, filename]
+    return []
+
+
+def get_sound_command(event_type=""):
     """Return an argument list; custom commands never receive shell expansion."""
+    if event_type in ("pv", "mention", "notice", "join", "quit"):
+        arguments = sound_file_command(
+            get_config(f"sound.{event_type}", "").strip()
+        )
+        if arguments:
+            return arguments
     sound_cmd = get_config("sound.cmd", "")
     if sound_cmd:
         try:
@@ -143,17 +258,9 @@ def get_sound_command():
             return []
         return arguments
 
-    sound_file = get_config("sound.file", "").strip()
-    if sound_file:
-        sound_file = os.path.abspath(os.path.expanduser(sound_file))
-        if os.path.isfile(sound_file):
-            if find_program("ffplay"):
-                return ["ffplay", "-nodisp", "-autoexit", "-loglevel",
-                        "quiet", sound_file]
-            if find_program("paplay"):
-                return ["paplay", sound_file]
-        else:
-            debug_log("Custom sound file not found")
+    arguments = sound_file_command(get_config("sound.file", "").strip())
+    if arguments:
+        return arguments
 
     system = detect_sound_system()
     if system == "paplay":
@@ -210,6 +317,8 @@ def start_process(arguments, timeout, completion, log_entry=None,
             )
         if not hook:
             raise RuntimeError("Process hook unavailable")
+        if token in pending_processes:
+            pending_processes[token]["hook"] = hook
     except Exception:
         job = pending_processes.pop(token, None)
         if job is not None:
@@ -254,11 +363,11 @@ def sound_finished(return_code, output):
         debug_log("Sound process failed or timed out")
 
 
-def play_notification_sound():
+def play_notification_sound(event_type=""):
     """Play configured audio asynchronously, without invoking a shell."""
-    if get_config("sound.enabled", "on") != "on":
+    if dnd_active() or get_config("sound.enabled", "on") != "on":
         return
-    arguments = get_sound_command()
+    arguments = get_sound_command(event_type)
     if arguments:
         start_process(arguments, SOUND_TIMEOUT, sound_finished)
 
@@ -267,12 +376,17 @@ def finish_notification(state):
     """Play sound once, even if all configured visual delivery methods fail."""
     if not state["finished"]:
         state["finished"] = True
-        play_notification_sound()
+        if not dnd_active():
+            if state["event_type"]:
+                play_notification_sound(state["event_type"])
+            else:
+                play_notification_sound()
 
 
 def delivery_finished(state, method, return_code, output):
     """Advance to fallback only after a final delivery failure."""
-    if state["finished"]:
+    if state["finished"] or dnd_active():
+        state["finished"] = True
         return
     success = return_code == 0
     if method == "zenity":
@@ -289,6 +403,12 @@ def delivery_finished(state, method, return_code, output):
 
 def deliver_next(state):
     """Try each distinct configured method at most once."""
+    if state["finished"] or dnd_active():
+        state["finished"] = True
+        return
+    state["message"] = private_body(
+        state["message"], state["sender"], state["event_type"]
+    )
     if not state["methods"]:
         finish_notification(state)
         return
@@ -323,14 +443,19 @@ def deliver_next(state):
         completion(weechat.WEECHAT_HOOK_PROCESS_ERROR, "")
 
 
-def send_notification(title, message, urgency="normal"):
+def send_notification(title, message, urgency="normal", event_type="",
+                      sender=""):
     """Deliver asynchronously with one fallback and one sound per event."""
+    if dnd_active():
+        return
+    message = private_body(message, sender, event_type)
     methods = list(dict.fromkeys([
         get_config("method.primary", "notify-send"),
         get_config("method.fallback", "terminal"),
     ]))
     state = {
         "title": title, "message": message, "methods": methods,
+        "event_type": event_type, "sender": sender,
         "urgency": urgency if urgency in ("low", "normal", "critical") else "normal",
         "duration": notification_timeout(), "finished": False,
     }
@@ -366,7 +491,9 @@ def cooldown_seconds():
 
 def release_notification(event):
     """Reserve the cooldown before starting any asynchronous delivery."""
-    key, title, message, urgency = event
+    if dnd_active():
+        return
+    key, title, message, urgency, sender = event
     if smart_enabled("antispam.enabled"):
         now = time.monotonic()
         duration = cooldown_seconds()
@@ -380,7 +507,7 @@ def release_notification(event):
         cooldown_cache[key] = now
     else:
         cooldown_cache.clear()
-    send_notification(title, message, urgency)
+    send_notification(title, message, urgency, event_type=key[2], sender=sender)
 
 
 def active_window(output):
@@ -457,7 +584,10 @@ def query_focus(batch):
 def notify_event(server, sender, event_type, title, message, urgency="normal"):
     """Apply shared focus detection and per-server/sender/event throttling."""
     global focus_pending
-    event = ((server, sender.lower(), event_type), title, message, urgency)
+    if dnd_active():
+        return
+    message = private_body(message, sender, event_type)
+    event = ((server, sender.lower(), event_type), title, message, urgency, sender)
     session = os.environ.get("XDG_SESSION_TYPE", "").lower()
     if (not smart_enabled("focus.suppress") or not os.environ.get("DISPLAY")
             or session not in ("", "x11") or os.environ.get("WAYLAND_DISPLAY")
@@ -561,12 +691,14 @@ def on_privmsg(data, signal, msg):
             return weechat.WEECHAT_RC_OK
 
         if weechat.info_get("irc_is_channel", f"{server},{target}") == "1":
-            if (get_config("notify.mention", "on") != "on"
-                    or not is_monitored_channel(target)
-                    or not is_mention(message, server)):
+            if not is_monitored_channel(target):
                 return weechat.WEECHAT_RC_OK
-            title = f"📢 Mención en {target}"
-            event_type = "mention"
+            if (get_config("notify.mention", "on") == "on"
+                    and is_mention(message, server)):
+                title = f"📢 Mención en {target}"
+                event_type = "mention"
+            else:
+                return weechat.WEECHAT_RC_OK
             urgency = "normal"
         else:
             # Only messages addressed to this server's nick are private.
@@ -603,7 +735,9 @@ def on_notice(data, signal, msg):
         sender = parsed["nick"]
         notify_event(
             server, sender, "notice",
-            "📌 Notice",
+            (f"📌 Notice in {target}" if privacy_enabled()
+             and weechat.info_get("irc_is_channel", f"{server},{target}") == "1"
+             else "📌 Notice"),
             f"{sender}: {message[:80]}{'...' if len(message) > 80 else ''}",
             "low",
         )
@@ -1067,6 +1201,10 @@ def cmd_alert(data, buffer, args):
     args_parts = args.split(" ", 2)
     cmd = args_parts[0].lower()
     
+    if cmd in ("dnd", "privacy"):
+        customization_command(args.split())
+        return weechat.WEECHAT_RC_OK
+
     # Comando: /alert debug on|off
     if cmd == "debug":
         if len(args_parts) > 1:
@@ -1186,6 +1324,9 @@ def cmd_alert(data, buffer, args):
         )
         return weechat.WEECHAT_RC_OK
     
+    weechat.prnt("", "  /alert dnd on|off|<minutes>|status")
+    weechat.prnt("", "  /alert privacy on|off|status")
+
     # Ayuda
     weechat.prnt("", "📚 SURTR ALERT - Comandos:")
     weechat.prnt("", "  /alert                   - Muestra estado")
@@ -1252,12 +1393,18 @@ def init_plugin():
         "presence_reply_cb", "",
     )
     weechat.hook_timer(1000, 0, 0, "presence_timer_cb", "")
+    weechat.hook_timer(1000, 0, 0, "customization_timer_cb", "")
+    weechat.hook_config(
+        f"plugins.var.python.{SCRIPT_NAME}.*", "customization_config_cb", ""
+    )
     
     # Registrar comando
     weechat.hook_command(
         "alert",
         "Surtr Alert - Notificaciones inteligentes para IRC",
-        "[on|off|debug|method|sound|soundfile|amigo|ignore|channel|test]",
+        "[on|off|debug|method|sound|soundfile|amigo|ignore|channel|test|dnd|privacy]",
+        "  /alert dnd on|off|<minutes>|status - Do not disturb\n"
+        "  /alert privacy on|off|status - Hide message content\n"
         "  /alert              - Muestra estado\n"
         "  /alert on|off       - Activa/desactiva todo\n"
         "  /alert debug on|off - Modo depuración\n"
