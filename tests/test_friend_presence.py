@@ -28,7 +28,8 @@ def presence(plugin, monkeypatch):
     p.api.infolist_get.return_value = ""
     p.now = 100.0
     monkeypatch.setattr(p.module.time, "monotonic", lambda: p.now)
-    p.settings["friends.list"] = "Friend,Other"
+    p.settings["friends.list.alpha"] = "Friend,Other"
+    p.settings["friends.list.beta"] = "Friend,Other"
     p.settings["notify.quit"] = "on"
     p.api.info_get_hashtable.side_effect = parse_fixture
     p.module.presence_connection_cb("", "irc_server_connected", "alpha")
@@ -243,11 +244,11 @@ def test_nick_changes_track_names_not_people(presence):
     assert p.module.send_notification.call_count == 2
 
 
-def test_commands_copy_legacy_list_and_support_empty_override(presence):
+def test_commands_preserve_other_server_and_support_empty_list(presence):
     p = presence
     p.module.friend_command("buffer", "del Friend")
     assert p.settings["friends.list.alpha"] == "Other"
-    assert p.settings["friends.list"] == "Friend,Other"
+    assert p.settings["friends.list.beta"] == "Friend,Other"
     p.module.friend_command("buffer", "del Other")
     assert p.settings["friends.list.alpha"] == ""
     assert tracker(p).names == {}
@@ -256,10 +257,12 @@ def test_commands_copy_legacy_list_and_support_empty_override(presence):
     p.module.friend_command("buffer", "add New")
     assert tracker(p).states == {"new": "unknown"}
     p.module.friend_command("buffer", "status")
-    assert "New (unknown)" in p.api.prnt.call_args.args[1]
+    assert any("new unknown" in " ".join(call.args[1].split()).lower()
+               for call in p.api.prnt.call_args_list)
     p.api.buffer_get_string.return_value = ""
     p.module.friend_command("", "add Global")
-    assert "Global" in p.settings["friends.list"]
+    assert "friends.list" not in p.settings
+    assert "-server <server>" in p.api.prnt.call_args.args[1]
 
 
 @pytest.mark.parametrize("arguments", [
@@ -280,7 +283,7 @@ def test_poll_batching_wire_limits_and_default_interval(presence):
     p = presence
     p.settings["presence.method"] = "ison"
     nicks = ["N" + str(index) + "x" * 60 for index in range(30)]
-    p.settings["friends.list"] = ",".join(nicks)
+    p.settings["friends.list.alpha"] = ",".join(nicks)
     tracker(p).tick(p.now)
     assert tracker(p).next_poll == p.now + 30
     received = []
@@ -337,7 +340,7 @@ def test_notification_options_do_not_block_state_updates(presence):
 def test_presence_uses_focus_and_antispam(smart):
     d = smart
     d.api.info_get.side_effect = lambda name, args: "1" if name == "irc_is_nick" else ""
-    d.settings["friends.list"] = "Friend"
+    d.settings["friends.list.alpha"] = "Friend"
     d.settings["notify.quit"] = "on"
     state = d.module.FriendPresence("alpha")
     state.observe("Friend", "offline")

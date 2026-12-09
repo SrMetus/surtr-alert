@@ -65,11 +65,69 @@ Run:
 /alert
 ```
 
-to display the current configuration and status.
+to display a branded SURTR ALERT header with the current version and a compact
+summary in four sections: SERVER, NOTIFICATIONS, DELIVERY
+and SMART SETTINGS. The server section shows the network, nickname and number
+of tracked friends. Outside an IRC server context, status says so and omits the nickname.
+DND expiration is displayed in local date/time with its timezone.
+Use `/alert help` or WeeChat's `/help alert` for the same command reference.
+
+The interface uses English throughout, with native WeeChat foreground colors:
+green for enabled/online, red for disabled/offline or errors, and yellow for
+warnings/unknown states. Emoji section icons, bold headings and bounded label padding keep the output
+readable in narrow buffers. Long nicknames put their state on the next line;
+long filenames and other values wrap naturally in WeeChat. Colors reset after each
+formatted value and use the terminal palette without overriding its background.
+
+`/alert config` uses a SURTR ALERT header and six compact groups: Notifications,
+Delivery, Sound, Filters, Smart Settings and Friends (presence settings). Descriptive labels show
+notification switches, delivery methods, sound filenames, ignored nicknames,
+monitored channels, focus settings, DND, privacy and debug status. Sound paths
+are shortened to filenames; a custom player command is identified without
+printing its arguments. Empty sound settings display Automatic or Default;
+empty channel filters display All channels. Durations use hours, minutes,
+seconds and milliseconds as needed. DND expiration uses local date/time.
+
+Settings are global except for the explicitly labeled server presence method,
+polling interval and friend count. Inherited presence values are marked
+(global). Outside IRC, global settings remain visible with a prompt to select
+an IRC buffer. Both status views show effective settings; Debug reflects the
+running mode set by `/alert debug` or at load. Unknown plugin keys and unrelated
+WeeChat options are not displayed.
+
+Full paths, command arguments and raw values remain available through native
+WeeChat configuration:
+
+```text
+/set plugins.var.python.surtr_alert.*
+/set plugins.var.python.surtr_alert.sound.file
+/set plugins.var.python.surtr_alert.presence.method.<server>
+```
+
+`/alert friend` is the only friend management command, supporting add, del, list
+and status with optional `-server` selection. Existing friend configuration data
+is unchanged. List and status show a server heading, each nickname's observed state,
+and total/online/offline/unknown counts. Every nickname has a colored `●`:
+green for Online, red for Offline, and yellow for Unknown. Nicknames use the
+normal foreground; status labels use their corresponding state color.
+Empty lists have an explicit message.
+Neither command sends a presence query; displayed states are the last recorded
+observations and remain unknown until observed.
+
+Both help entry points share the branded header and group commands into
+Commands, Notifications, Friends,
+Sound, Filters, Privacy (including DND), and Debugging, with configuration examples.
+
+Startup shows the actual script version, a successful-load confirmation, the
+detected audio player (or None detected), and `/alert help`. Branded headers
+use compact 30-column separators in WeeChat's native cyan. Notification titles
+and command confirmations include meaningful icons; desktop titles contain no
+WeeChat color codes. Emoji appearance and width depend on the terminal font.
 
 ### Main commands
 
 ```text
+/alert config
 /alert on
 /alert off
 
@@ -87,16 +145,24 @@ to display the current configuration and status.
 /alert soundfile /path/to/sound.mp3
 /alert soundfile clear
 
-/alert amigo add <nick>
-/alert amigo del <nick>
+/alert friend add <nick>
+/alert friend del <nick>
+/alert friend list
+/alert friend status
+/alert friend add <nick> -server <server>
 
 /alert ignore add <nick>
 /alert ignore del <nick>
+/alert ignore list
 
 /alert channel add <channel>
 /alert channel del <channel>
 /alert channel clear
+/alert channel list
 
+/alert dnd on|off|<minutes>|status
+/alert privacy on|off|status
+/alert help
 /alert test
 ```
 
@@ -144,8 +210,8 @@ settings never prevents the presence state from being updated.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `friends.list` | empty | Legacy comma-separated fallback for every server |
-| `friends.list.<server>` | unset | Server list replacing the global fallback; empty disables it |
+| `friends.list` | not created | Inactive legacy data retained for manual migration |
+| `friends.list.<server>` | unset (empty list) | Independent comma-separated list for this server only |
 | `presence.method` | `auto` | `auto`, `monitor`, or `ison` |
 | `presence.method.<server>` | unset | Override the global method |
 | `presence.poll_interval` | `30` | ISON polling interval in seconds, integer 1–86400 |
@@ -161,14 +227,14 @@ A full or failed MONITOR list switches tracking to ISON for that connection.
 Invalid methods and intervals use `auto` and 30 seconds without rewriting settings.
 
 ```text
-/alert amigo add Friend
-/alert amigo del Friend
-/alert amigo list
-/alert amigo status
-/alert amigo add Friend -server NetChat
-/alert amigo del Friend -server NetChat
-/alert amigo list -server NetChat
-/alert amigo status -server NetChat
+/alert friend add Friend
+/alert friend del Friend
+/alert friend list
+/alert friend status
+/alert friend add Friend -server NetChat
+/alert friend del Friend -server NetChat
+/alert friend list -server NetChat
+/alert friend status -server NetChat
 
 /set plugins.var.python.surtr_alert.friends.list.NetChat Friend,OtherFriend
 /set plugins.var.python.surtr_alert.presence.method auto
@@ -182,18 +248,47 @@ Invalid methods and intervals use `auto` and 30 seconds without rewriting settin
 ```
 
 Use the exact internal WeeChat server name. Commands default to the current
-buffer's server; from a buffer without a server they operate on the legacy global
-list. Explicit server names must exist in WeeChat and contain only ASCII letters,
+buffer's server. From a buffer without an IRC server, `-server <server>` is
+required for add, del, list and status. Explicit server names must exist in WeeChat and contain only ASCII letters,
 digits, dots, underscores or hyphens (up to 128 characters). Friend names use
 conservative IRC ASCII nickname syntax (up to 64 characters), also checked with
 WeeChat's native nickname validator. Server CASEMAPPING supports `ascii`,
 `strict-rfc1459` and `rfc1459` (the default if not advertised).
 
-No automatic configuration rewrite is needed. Existing `friends.list` applies
-independently to servers without an override. The first server-specific add/del
-copies that server's effective list before editing it. An explicitly empty list
-stays empty; `/unset plugins.var.python.surtr_alert.friends.list.<server>` restores
-the global fallback. Configuration changes are picked up on the next timer tick.
+Friend lists never inherit `friends.list`. An unconfigured server starts empty;
+adding or removing a friend changes only `friends.list.<server>`. Removing that
+option with `/unset` also leaves the server with an empty list. Existing
+server-specific lists are preserved, including explicitly empty lists.
+Configuration changes are picked up on the next timer tick.
+
+#### Legacy configuration migration
+
+Non-empty `friends.list` values remain stored but inactive. Startup prints a
+migration reminder; the plugin never assigns these friends to any server.
+To migrate manually:
+
+1. Inspect `/set plugins.var.python.surtr_alert.friends.list` and the existing
+   `/alert friend list -server <server>` for each intended server.
+2. Add each intended friend with `/alert friend add <nick> -server <server>`.
+   This preserves other friends already configured for that server. Alternatively,
+   set `plugins.var.python.surtr_alert.friends.list.<server>` to a comma-separated
+   list, taking care to include existing friends because `/set` replaces the list.
+3. Verify `/alert friend list -server <server>` for every intended server. Only
+   then, if desired, manually `/unset plugins.var.python.surtr_alert.friends.list`.
+
+Initialization migrates valid legacy `notify.private` values (`on` or `off`) to
+`notify.pv` only when the latter option is absent, before installing defaults.
+An explicitly configured `notify.pv`, even empty, is never overwritten. Once the
+destination exists, the valid obsolete `notify.private` option is removed.
+Unrecognized legacy values remain stored for manual review; if `notify.pv` is
+missing it receives its normal `on` default.
+
+Cleanup removes only these exact obsolete keyword options: `notify.keyword`,
+`keywords.list`, and `sound.keyword`. Keyword notifications are unsupported.
+Other unknown options are preserved, including unknown keyword-related names;
+there is no wildcard deletion. Repeating initialization does not change migrated
+settings. All current notification, sound, presence, focus, anti-spam, DND and
+privacy settings are preserved. Normal WeeChat configuration saving applies.
 
 Presence uses the documented
 [WeeChat 4.10.5 IRC signals and command redirection API](https://weechat.org/files/doc/weechat/stable/weechat_plugin_api.en.html#_hsignal_irc_redirect_command).
@@ -392,10 +487,10 @@ No external web service is required.
 ## Development
 
 Maintainers run validations using uv. Agents must not execute tests, linters,
-compilation or syntax checks. To run the focused smart notification tests:
+compilation or syntax checks. To run the focused configuration and affected regression tests:
 
 ```bash
-uv run --with pytest python -m pytest -q tests/test_smart_notifications.py
+uv run --with pytest python -m pytest -q tests/test_configuration_consistency.py tests/test_friend_presence.py tests/test_irc_events.py tests/test_notification_customization.py
 ```
 
 Because the script depends on WeeChat's Python API, full behavior should be tested inside WeeChat.
@@ -407,7 +502,8 @@ MIT License. See [LICENSE](LICENSE).
 ### Advanced notification customization
 
 All settings below use the `plugins.var.python.surtr_alert.` prefix. Existing
-settings are preserved; no configuration migration is required.
+settings are preserved; obsolete options are handled as described in the legacy
+configuration migration section.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
