@@ -1,8 +1,9 @@
 # Installation
 
 Surtr Alert needs WeeChat with Python scripting support and no third-party
-Python modules. WeeChat 4.1.1 and Python 3.9 are **targeted minimum versions**,
-not validated minimum versions. See [compatibility](compatibility.md) for the
+Python modules. WeeChat 4.1.1 is a **targeted minimum**, not an
+integration-validated minimum. Python 3.9–3.14 have automated test coverage;
+this does not establish real WeeChat integration on each version. See [compatibility](compatibility.md) for the
 maintainer's tested environment.
 
 ## Required packages
