@@ -1,5 +1,7 @@
 # Surtr Alert
 
+[![CI](https://github.com/SrMetus/surtr-alert/actions/workflows/ci.yml/badge.svg)](https://github.com/SrMetus/surtr-alert/actions/workflows/ci.yml)
+
 Surtr Alert is a lightweight notification plugin for WeeChat on Linux.
 
 It monitors relevant IRC activity and sends desktop notifications so you can keep using WeeChat without having to watch the terminal constantly.
@@ -45,6 +47,49 @@ The startup banner also includes `/alert doctor`.
 These results do not verify WSL, Wayland, headless sessions or other
 distributions. Confirmed package availability is separate from integration
 testing.
+
+## Automated testing and continuous integration
+
+With [uv installed](https://docs.astral.sh/uv/getting-started/installation/),
+run the complete test suite from the repository root:
+
+```bash
+uv run --isolated --no-project --python 3.14 --with pytest==8.4.2 python -m pytest -q tests
+```
+
+uv selects the requested Python version (downloading it if necessary) and
+manages pytest in an isolated environment. No project installation is needed.
+pytest is a test-only dependency; the plugin still has no third-party runtime
+Python dependencies. CI and this command use pytest 8.4.2 so every matrix entry
+uses the same pytest release with Python 3.9 support.
+
+The [CI workflow](.github/workflows/ci.yml) runs on pushes to `main`, pull
+requests targeting `main`, and manual `workflow_dispatch` runs. Each Ubuntu job
+runs all tests on one of Python **3.9, 3.10, 3.11, 3.12, 3.13 and 3.14**, using
+an available patch release for that minor version. Jobs have a ten-minute
+timeout. A test failure fails its job; matrix fail-fast is disabled so the
+other Python versions can finish independently.
+
+To exercise the same matrix locally, stopping with a nonzero exit status if
+any version fails:
+
+```bash
+for version in 3.9 3.10 3.11 3.12 3.13 3.14; do
+    uv run --isolated --no-project --python "$version" --with pytest==8.4.2 python -m pytest -q tests || exit "$?"
+done
+```
+
+The tests mock WeeChat and external process hooks. They require no WeeChat
+installation, graphical session, audio service or external IRC connection.
+They exercise Python behavior and simulated API interactions, not real desktop
+delivery, sound, focus detection or live IRC behavior. Those still require
+[manual integration testing](docs/troubleshooting.md) in the target environment.
+
+Source review found no apparent syntax or standard-library incompatibilities
+across Python 3.9–3.14. In particular, `str.removeprefix` in the plugin and test
+fixtures requires Python 3.9, consistent with the targeted minimum. This review
+does not establish passing matrix results: those remain pending actual GitHub
+Actions runs. The maintainer's local results above are separate evidence.
 
 ## Environment diagnostics and compatibility
 
