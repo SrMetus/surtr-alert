@@ -47,16 +47,16 @@ OPTIONS = {
     "focus.window_title": "weechat",
     "antispam.enabled": "on",
     "antispam.cooldown": "5",
-    
+
     # Delivery methods
     "method.primary": "notify-send",  # terminal, notify-send, zenity, log
     "method.fallback": "terminal",
-    
+
     # Sound
     "sound.enabled": "on",
     "sound.cmd": "",  # Auto-detect when empty
     "sound.file": "",  # Optional custom sound file path
-    
+
     "sound.pv": "",
     "sound.mention": "",
     "sound.notice": "",
@@ -66,11 +66,11 @@ OPTIONS = {
     # Friend lists are configured only through friends.list.<server>.
     "presence.method": "auto",
     "presence.poll_interval": "30",
-    
+
     # Filters
     "filters.channels": "",  # Monitored channels (empty = all)
     "filters.ignore_nicks": "NickServ,ChanServ,MemoServ",
-    
+
     # General
     "debug": "off",
 }
@@ -1045,10 +1045,10 @@ def notify_event(server, sender, event_type, title, message, urgency="normal"):
 def is_mention(msg, server=""):
     """Detect mentions of the current nick on the event's server."""
     nick = get_current_nick(server)
-   
+
     if not nick:
         return False
-    
+
     nick_length = len(nick)
     nick = re.escape(nick)
     # Preserve the existing mention patterns, treating nicknames literally.
@@ -1057,11 +1057,11 @@ def is_mention(msg, server=""):
         rf'(?i){nick}[:,!]\s*',      # nick: or nick, or nick!
         rf'(?i)\b{nick}\b',          # A complete nickname word
     ]
-    
+
     # Avoid false positives for short nicknames.
     if nick_length <= 2:
         patterns = patterns[:2]  # Only @nick and nick: / nick,
-    
+
     for pattern in patterns:
         if re.search(pattern, msg, re.IGNORECASE):
             return True
@@ -1642,14 +1642,14 @@ def friend_command(buffer, arguments):
 def cmd_alert(data, buffer, args):
     """Manage the plugin through /alert."""
     global ignore_nicks, monitored_channels, debug
-    
+
     if not args:
         display_status(buffer)
         return weechat.WEECHAT_RC_OK
-    
+
     args_parts = args.split(" ", 2)
     cmd = args_parts[0].lower()
-    
+
     if cmd == "doctor":
         display_doctor()
         return weechat.WEECHAT_RC_OK
@@ -1669,7 +1669,7 @@ def cmd_alert(data, buffer, args):
             set_config("debug", "on" if debug else "off")
             ui_row("🐛 Debug", ui_state("on" if debug else "off"))
         return weechat.WEECHAT_RC_OK
-    
+
     if cmd == "friend":
         friend_command(buffer, args.partition(" ")[2])
         return weechat.WEECHAT_RC_OK
@@ -1679,10 +1679,10 @@ def cmd_alert(data, buffer, args):
         if len(args_parts) < 3:
             ui_row("Ignored nicknames", ", ".join(sorted(ignore_nicks)) or "(none)")
             return weechat.WEECHAT_RC_OK
-        
+
         action = args_parts[1].lower()
         nick_ignore = args_parts[2].lower()
-        
+
         if action == "add":
             ignore_nicks.add(nick_ignore)
             set_config("filters.ignore_nicks", ",".join(ignore_nicks))
@@ -1695,7 +1695,7 @@ def cmd_alert(data, buffer, args):
             else:
                 ui_message(f"{nick_ignore} is not in the ignored list", "yellow")
         return weechat.WEECHAT_RC_OK
-    
+
     # Command: /alert channel add|del|list
     if cmd == "channel":
         if args.split()[1:] == ["clear"]:
@@ -1706,12 +1706,12 @@ def cmd_alert(data, buffer, args):
         if len(args_parts) < 3:
             ui_row("Monitored channels", ", ".join(sorted(monitored_channels)) or "(all)")
             return weechat.WEECHAT_RC_OK
-        
+
         action = args_parts[1].lower()
         channel = args_parts[2].lower()
         if not channel.startswith("#"):
             channel = "#" + channel
-        
+
         if action == "add":
             monitored_channels.add(channel)
             set_config("filters.channels", ",".join(monitored_channels))
@@ -1728,7 +1728,7 @@ def cmd_alert(data, buffer, args):
             set_config("filters.channels", "")
             weechat.prnt("", "🔎 All channel filters cleared")
         return weechat.WEECHAT_RC_OK
-    
+
     # Command: /alert method <method>
     if cmd == "method":
         if len(args_parts) > 1:
@@ -1740,7 +1740,7 @@ def cmd_alert(data, buffer, args):
             else:
                 ui_message(f"Valid methods: {', '.join(valid_methods)}", "red")
         return weechat.WEECHAT_RC_OK
-    
+
     # Command: /alert sound on|off
     if cmd == "sound":
         if len(args_parts) > 1:
@@ -1770,7 +1770,7 @@ def cmd_alert(data, buffer, args):
                 f"🔊 Sound file: {current if current else '(automatic)'}"
             )
         return weechat.WEECHAT_RC_OK
-    
+
     # Command: /alert on|off (all)
     if cmd == "on" or cmd == "off":
         state = "on" if cmd == "on" else "off"
@@ -1785,7 +1785,7 @@ def cmd_alert(data, buffer, args):
             "normal"
         )
         return weechat.WEECHAT_RC_OK
-    
+
     if cmd != "help":
         ui_message("Unknown command. Use /alert help.", "red")
         return weechat.WEECHAT_RC_OK
@@ -1801,26 +1801,26 @@ def cmd_alert(data, buffer, args):
 def init_plugin():
     """Initialize the plugin."""
     global ignore_nicks, monitored_channels, debug
-    
+
     # Register the plugin
     if not weechat.register(SCRIPT_NAME, SCRIPT_AUTHOR, SCRIPT_VERSION,
                             SCRIPT_LICENSE, SCRIPT_DESC, "", ""):
         return weechat.WEECHAT_RC_ERROR
-    
+
     initialize_configuration()
 
     # Load runtime settings.
     # Load configuration
     debug = get_config("debug", "off") == "on"
-    
+
     # Load ignored nicknames
     ignore_str = get_config("filters.ignore_nicks", "NickServ,ChanServ,MemoServ")
     ignore_nicks = set([n.strip().lower() for n in ignore_str.split(",") if n.strip()])
-    
+
     # Load monitored channels
     channels_str = get_config("filters.channels", "")
     monitored_channels = set([n.strip().lower() for n in channels_str.split(",") if n.strip()])
-    
+
     # Register hooks
     weechat.hook_signal("*,irc_in_PRIVMSG", "on_privmsg", "")
     weechat.hook_signal("*,irc_in_NOTICE", "on_notice", "")
@@ -1839,7 +1839,7 @@ def init_plugin():
     weechat.hook_config(
         f"plugins.var.python.{SCRIPT_NAME}.*", "customization_config_cb", ""
     )
-    
+
     # Register command
     weechat.hook_command(
         "alert",
@@ -1850,7 +1850,7 @@ def init_plugin():
         "cmd_alert",
         ""
     )
-    
+
     # Detect audio player
     sound_system = detect_sound_system()
     ui_message(ui_brand())
@@ -1864,7 +1864,7 @@ def init_plugin():
         debug_log(f"Audio player detected: {sound_system}")
     else:
         debug_log("No audio player detected")
-    
+
     return weechat.WEECHAT_RC_OK
 
 # ------------------------------------------------------------
