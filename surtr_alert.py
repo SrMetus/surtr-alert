@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 #
-# surtr_alert.py - Notification plugin for WeeChat (native Linux)
-# Version: 2.1
-# Author: Surtr
+# surtr_alert.py - Notification plugin for WeeChat on Linux
+# Version: 3.0.0
+# Author: Sebastian Gaggero
+# SPDX-FileCopyrightText: 2026 Sebastian Gaggero
+# SPDX-License-Identifier: MIT
 #
 # Description:
 #   Notify for mentions, private messages, notices and friend presence.
@@ -25,7 +27,7 @@ from pathlib import Path
 
 SCRIPT_NAME = "surtr_alert"
 SCRIPT_AUTHOR = "Sebastian Gaggero"
-SCRIPT_VERSION = "2.1"
+SCRIPT_VERSION = "3.0.0"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Smart IRC notifications"
 

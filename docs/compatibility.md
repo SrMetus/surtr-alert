@@ -2,15 +2,39 @@
 
 ## Verified maintainer results
 
-The maintainer reports **350 automated tests passed in 0.99 seconds** and
-successful manual checks on **CachyOS with XFCE/X11, WeeChat 4.10.5,
-Python 3.14.10 and Kitty**. Desktop notifications, sound, X11 focus suppression
-and `/alert doctor` work in this environment. The startup banner includes
+The maintainer reports the following final local results for the Surtr Alert
+**3.0.0 release candidate**:
+
+| Python | Result | Duration |
+| --- | --- | --- |
+| 3.9 | 350 passed | 1.19s |
+| 3.10 | 350 passed | 1.31s |
+| 3.11 | 350 passed | 1.12s |
+| 3.12 | 350 passed | 0.93s |
+| 3.13 | 350 passed | 0.91s |
+| 3.14 | 350 passed | 0.96s |
+
+Total: **2100 successful test executions for the final release candidate**.
+Previous CI runs recorded 2100 successful executions across the same Python
+versions; **final release CI remains pending**. Tests mock WeeChat and process
+hooks, so they do not establish real desktop, audio or live IRC integration.
+
+For the final candidate, the maintainer successfully loaded Surtr Alert 3.0.0
+in **WeeChat 4.10.5 on CachyOS** and verified the startup banner and
+`/alert doctor`.
+
+Earlier manual checks verified desktop notifications, sound, X11 focus
+suppression and diagnostics on **CachyOS with XFCE/X11, WeeChat 4.10.5,
+Python 3.14.10 and Kitty**. The startup banner includes
 `🩺 Diagnostics: /alert doctor` immediately after the commands line.
 
-WeeChat 4.1.1 and Python 3.9 remain **targeted minimum versions**, not validated
-minimum versions. Automated tests, API review and confirmed package availability
+WeeChat 4.1.1 remains a **targeted minimum**, not an integration-validated
+minimum. Python 3.9 is covered by automated tests; real WeeChat integration
+with that Python version remains unverified. Automated tests, API review and confirmed package availability
 do not establish integration compatibility with other environments.
+
+Additional platform integration validation remains pending in
+[issue #18](https://github.com/SrMetus/surtr-alert/issues/18).
 
 ## API compatibility
 
@@ -28,7 +52,7 @@ version is 4.10.5 in the environment listed above.
 
 | Environment | Evidence and limitations |
 | --- | --- |
-| CachyOS, XFCE/X11, Kitty; WeeChat 4.10.5; Python 3.14.10 | Maintainer-verified notifications, sound, focus suppression, doctor and startup banner |
+| CachyOS, XFCE/X11, Kitty; WeeChat 4.10.5; Python 3.14.10 | Earlier integration: notifications, sound and focus suppression; final 3.0.0 checks on CachyOS / WeeChat 4.10.5: loading, startup banner and doctor |
 | Ubuntu 24.04 LTS, WeeChat 4.1.1, WSL2 + WSLg | Observed Pulse endpoint, initially missing notification service and Dunst warnings; this implementation's integration remains unverified |
 | Other native X11 desktops | Integration unverified; validate focus with the local window manager |
 | Native Wayland / XWayland | Integration unverified; native Wayland focus unsupported and fails open |
