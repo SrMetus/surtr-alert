@@ -507,12 +507,13 @@ def test_startup_banner_uses_detected_player_and_current_version(
     p.module.init_plugin()
     rows = [call.args[1] for call in p.api.prnt.call_args_list]
     separator = "<cyan>" + "━" * 30 + "<reset>"
-    assert rows[-6:] == [
+    assert rows[-7:] == [
         "<bold>🔔 SURTR ALERT test-version<reset>",
         separator,
         "<green>✓ Successfully loaded<reset>",
         f"🔊 Audio player: {player or 'None detected'}",
         "📖 Commands: /alert help",
+        "🩺 Diagnostics: /alert doctor",
         separator,
     ]
     p.module.detect_sound_system.assert_called_once_with()

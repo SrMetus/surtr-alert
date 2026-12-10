@@ -25,8 +25,8 @@ It monitors relevant IRC activity and sends desktop notifications so you can kee
 
 - Linux
 - WeeChat with Python scripting support
-- Python 3
-- `notify-send` for desktop notifications
+- Targeted minimums: WeeChat 4.1.1 and Python 3.9 (not validated minimums)
+- Optional `notify-send` plus a working notification service for desktop delivery
 
 Optional sound support can use tools such as:
 
@@ -35,26 +35,46 @@ Optional sound support can use tools such as:
 - `aplay`
 - `canberra-gtk-play`
 
+## Verified environment
+
+The maintainer reports **350 automated tests passed in 0.99 seconds**.
+On **CachyOS with XFCE/X11, WeeChat 4.10.5, Python 3.14.10 and Kitty**, desktop
+notifications, sound, X11 focus suppression and `/alert doctor` are working.
+The startup banner also includes `/alert doctor`.
+
+These results do not verify WSL, Wayland, headless sessions or other
+distributions. Confirmed package availability is separate from integration
+testing.
+
+## Environment diagnostics and compatibility
+
+Use `/alert doctor` for distribution, WSL/WSLg and display hints, WeeChat/Python
+versions, notification executables/service ownership, audio players/service
+and focus capability. Available, Missing, Unsupported and Unverified describe
+specific evidence; installed executables and display variables do not prove
+working backends. Service probes are asynchronous and bounded. Existing methods
+and custom sounds are preserved; no Windows backend is introduced.
+
+See [installation by distribution](docs/installation.md),
+[compatibility and tested versus unverified environments](docs/compatibility.md),
+and [troubleshooting and manual validation](docs/troubleshooting.md).
+Wayland/Windows Terminal focus is unsupported and fails open. Working Linux
+graphical delivery under WSL remains available; headless sessions can use
+terminal/log. Missing default sound files no longer trigger nonexistent paths
+or ALSA noise playback; configure a readable sound file if needed.
+
 ## Installation
 
-Copy `surtr_alert.py` into your WeeChat Python scripts directory.
+Follow the [installation guide](docs/installation.md) for copy-paste package
+commands, separated into required and optional dependencies, then script
+installation, autoload and updates. It covers custom WeeChat data directories.
 
-A common location is:
-
-```text
-~/.local/share/weechat/python/
-```
-
-To load it manually from WeeChat:
+After copying the script into your WeeChat data directory's `python/` folder,
+run these commands inside WeeChat:
 
 ```text
 /python load surtr_alert.py
-```
-
-To load it automatically when WeeChat starts, place the script in:
-
-```text
-~/.local/share/weechat/python/autoload/
+/alert doctor
 ```
 
 ## Usage
@@ -119,7 +139,8 @@ Commands, Notifications, Friends,
 Sound, Filters, Privacy (including DND), and Debugging, with configuration examples.
 
 Startup shows the actual script version, a successful-load confirmation, the
-detected audio player (or None detected), and `/alert help`. Branded headers
+detected audio player (or None detected), `/alert help`, and then
+`🩺 Diagnostics: /alert doctor`. Branded headers
 use compact 30-column separators in WeeChat's native cyan. Notification titles
 and command confirmations include meaningful icons; desktop titles contain no
 WeeChat color codes. Emoji appearance and width depend on the terminal font.
@@ -319,7 +340,7 @@ Surtr Alert's own redirected queries are consumed; unrelated raw 303/732/733
 messages do not change its state. Concurrent clients/scripts and real server
 behavior should still be exercised in the target WeeChat environment.
 
-Maintainer validation (not executed by the agent):
+Maintainer regression commands:
 
 ```bash
 uv run --with pytest python -m pytest -q tests/test_friend_presence.py
@@ -520,7 +541,7 @@ Event sound files take precedence over the global sound configuration. An empty,
 invalid, unreadable or unavailable event file falls back to the existing
 `sound.cmd`, then `sound.file`/automatic selection behavior. A configured
 `sound.cmd` retains its existing precedence and validation. File playback tries
-`ffplay`, `paplay`, `aplay`, then `canberra-gtk-play`. Paths may contain spaces
+`ffplay`, `paplay`, `aplay` (WAV only), then `canberra-gtk-play`. Paths may contain spaces
 and expand `~`; they must identify readable regular files. Arguments are passed
 literally without a shell. All sounds remain asynchronous and respect
 `sound.enabled`. File format support depends on the selected player; playback
@@ -567,7 +588,7 @@ already accepted by the desktop service, audio already played, or log entries
 already written by a worker. Existing logs and WeeChat's own message buffers or
 logging are outside this plugin's privacy protection.
 
-Targeted maintainer validation (not run by the implementation agent):
+Targeted maintainer regression commands:
 
 ```sh
 uv run --with pytest pytest tests/test_notification_customization.py
