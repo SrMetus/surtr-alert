@@ -16,6 +16,7 @@ import os
 import re
 import time
 import json
+import platform
 from pathlib import Path
 
 # ------------------------------------------------------------
@@ -88,6 +89,7 @@ FOCUS_TIMEOUT = 500
 SMART_CACHE_LIMIT = 1024
 cooldown_cache = {}
 focus_pending = None
+focus_retry_after = 0.0
 
 # ------------------------------------------------------------
 # UTILITY FUNCTIONS
@@ -166,7 +168,7 @@ UI_SECTION_ICONS = {
     "SERVER": "🌐", "NOTIFICATIONS": "🔔", "DELIVERY": "📡",
     "SOUND": "🔊", "FRIENDS": "👥", "FILTERS": "🔎",
     "SMART SETTINGS": "⚙", "PRIVACY": "🔒", "COMMANDS": "📖",
-    "DEBUGGING": "🐛", "CONFIGURATION": "⚙",
+    "DEBUGGING": "🐛", "CONFIGURATION": "⚙", "ENVIRONMENT": "🩺",
 }
 
 
@@ -216,6 +218,7 @@ def ui_row(label, value):
 
 COMMAND_HELP = """COMMANDS
 /alert - Current server summary
+/alert doctor - Environment and backend diagnostics
 /alert config - Detailed plugin settings for this buffer
 /alert help - Command reference (also /help alert)
 
@@ -407,9 +410,169 @@ def find_program(name):
     return program_cache[name]
 
 
+def read_system_file(filename):
+    """Read bounded system metadata; absent optional files are normal."""
+    try:
+        with open(filename, encoding="utf-8", errors="replace") as stream:
+            return stream.read(8192)
+    except OSError:
+        return ""
+
+
+def environment_info():
+    """Describe evidence, never infer working services from environment hints."""
+    kernel = platform.release().lower()
+    wsl = ("microsoft" in kernel or "wsl" in kernel
+           or bool(os.environ.get("WSL_INTEROP")))
+    wslg = wsl and os.path.isdir("/mnt/wslg")
+    release = read_system_file("/etc/os-release")
+    if not release:
+        release = read_system_file("/usr/lib/os-release")
+    distro = "Unknown Linux distribution"
+    for line in release.splitlines():
+        if line.startswith("PRETTY_NAME="):
+            distro = line.partition("=")[2].strip().strip('\"\'')
+            break
+    wayland = (bool(os.environ.get("WAYLAND_DISPLAY"))
+               or os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland")
+    x11 = bool(os.environ.get("DISPLAY"))
+    display = ("Wayland + X11 hints" if wayland and x11 else
+               "Wayland hints" if wayland else "X11 hints" if x11 else
+               "Headless (no display hints)")
+    audio = []
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if os.environ.get("PULSE_SERVER") or os.path.exists("/mnt/wslg/PulseServer"):
+        audio.append("PulseAudio endpoint hint")
+    if runtime and os.path.exists(os.path.join(runtime, "pulse/native")):
+        audio.append("PulseAudio socket hint")
+    if runtime and os.path.exists(os.path.join(runtime, "pipewire-0")):
+        audio.append("PipeWire socket hint (Pulse compatibility unverified)")
+    if os.path.isdir("/dev/snd"):
+        audio.append("ALSA device hint")
+    return {"distribution": distro,
+            "platform": "WSL + WSLg hints" if wslg else "WSL" if wsl else
+            "Native Linux" if platform.system() == "Linux" else platform.system(),
+            "display": display, "audio": "; ".join(audio) or "No audio hints"}
+
+
+def focus_capability():
+    """Only query a potentially usable X11 session; never query Windows focus."""
+    if os.environ.get("WT_SESSION"):
+        return "Unsupported", "Windows Terminal focus is not X11"
+    if (os.environ.get("WAYLAND_DISPLAY") or
+            os.environ.get("XDG_SESSION_TYPE", "").lower() not in ("", "x11")):
+        return "Unsupported", "Native Wayland/other session; focus fails open"
+    if not os.environ.get("DISPLAY"):
+        return "Unsupported", "No X11 display; focus fails open"
+    if not find_program("xprop"):
+        return "Missing", "Install xprop for X11 focus detection"
+    if time.monotonic() < focus_retry_after:
+        return "Unverified", "X11 query failed; retry after 60 seconds"
+    return "Unverified", "X11 candidate; active-window validation required"
+
+
+def diagnostic_row(label, state, detail):
+    color = {"Available": "green", "Missing": "red"}.get(state, "yellow")
+    # Metadata/configuration must not inject terminal controls or extra lines.
+    detail = "".join(c for c in str(detail) if c.isprintable())[:240]
+    ui_row(label, ui_text(f"● {state}", color) + " — " + detail)
+
+
+def display_doctor():
+    """Read-only diagnostics: queries never notify, play audio or start daemons."""
+    program_cache.clear()
+    info = environment_info()
+    ui_message(ui_brand())
+    ui_message(ui_separator())
+    ui_message(ui_heading("ENVIRONMENT"))
+    for label, detail in (("Distribution", info["distribution"]),
+                          ("Platform", info["platform"]),
+                          ("WeeChat", weechat.info_get("version", "") or "Unknown"),
+                          ("Python", platform.python_version())):
+        state = "Unverified" if detail.startswith("Unknown") else "Available"
+        diagnostic_row(label, state, detail)
+    diagnostic_row("Display", "Unverified", info["display"])
+    ui_message(ui_heading("DELIVERY"))
+    for name in ("notify-send", "zenity"):
+        diagnostic_row(name, "Available" if find_program(name) else "Missing",
+                       "Executable only; backend unverified" if find_program(name)
+                       else "Optional; use terminal/log or install this utility")
+    for key in ("primary", "fallback"):
+        method = get_config("method." + key, "")
+        state = ("Unsupported" if method not in ("notify-send", "zenity", "terminal", "log")
+                 else "Missing" if method in ("notify-send", "zenity") and not find_program(method)
+                 else "Available" if method in ("terminal", "log") else "Unverified")
+        diagnostic_row(key.title(), state, method or "Empty method; configure terminal/log")
+    ui_message(ui_heading("SOUND"))
+    players = [p for p in AUDIO_PLAYERS if find_program(p)]
+    diagnostic_row("Audio players", "Available" if players else "Missing",
+                   ", ".join(players) or "Install an optional player or disable sound")
+    diagnostic_row("Audio environment", "Unverified", info["audio"])
+    sound = get_sound_command()
+    usable = bool(sound and find_program(sound[0]))
+    diagnostic_row(
+        "Sound selection", "Unverified" if usable else "Missing",
+        "Player found; file decoding and playback unverified" if usable else
+        "Set a readable sound.file and install its player",
+    )
+    diagnostic_row("Sound enabled", "Available",
+                   get_config("sound.enabled", "on"))
+    diagnostic_row("Focus", *focus_capability())
+    ui_message(ui_separator())
+    # Use the bus daemon itself: a failed connection cannot prove service absence.
+    if find_program("gdbus"):
+        def service_result(code, output):
+            value = output.strip()
+            state = ("Available" if code == 0 and value == "(true,)" else
+                     "Missing" if code == 0 and value == "(false,)" else "Unverified")
+            diagnostic_row("🔔 Service", state,
+                           "Notification bus owner present; rendering unverified" if state == "Available" else
+                           "No notification bus owner; check desktop service or use fallback" if state == "Missing" else
+                           "Session bus query failed/timed out; check your desktop session")
+        start_process(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
+                       "--object-path", "/org/freedesktop/DBus", "--method",
+                       "org.freedesktop.DBus.NameHasOwner", "org.freedesktop.Notifications"],
+                      PROCESS_TIMEOUT, service_result, capture_output=True)
+    else:
+        diagnostic_row("🔔 Service", "Unverified", "Optional gdbus missing; delivery still attempts configured backend")
+    if find_program("pactl"):
+        start_process(["pactl", "info"], PROCESS_TIMEOUT,
+                      lambda code, output: diagnostic_row(
+                          "🔊 Pulse service", "Available" if code == 0 else "Unverified",
+                          "Pulse protocol responds (PulseAudio/PipeWire); playback unverified" if code == 0 else
+                          "Connection failed/timed out; check audio session or WSLg"))
+    else:
+        diagnostic_row("🔊 Pulse service", "Unverified", "Optional pactl missing; ALSA/player delivery remains available")
+
+
+AUDIO_PLAYERS = ("paplay", "aplay", "canberra-gtk-play", "ffplay")
+
+
+def default_sound_command():
+    """Try existing theme files; never play noise or a nonexistent placeholder."""
+    roots = [os.path.expanduser("~/.local/share"), "/usr/local/share", "/usr/share"]
+    for root in roots:
+        for name in ("message", "message-new-instant", "complete", "bell"):
+            for extension in ("oga", "ogg", "wav"):
+                filename = os.path.join(root, "sounds", "freedesktop", "stereo",
+                                        name + "." + extension)
+                if not os.path.isfile(filename) or not os.access(filename, os.R_OK):
+                    continue
+                for player in AUDIO_PLAYERS:
+                    if player == "aplay" and extension != "wav":
+                        continue
+                    if find_program(player):
+                        flags = {"canberra-gtk-play": ["-f"],
+                                 "ffplay": ["-nodisp", "-autoexit", "-loglevel", "quiet"]}.get(player, [])
+                        return [player, *flags, filename]
+    if find_program("canberra-gtk-play"):
+        return ["canberra-gtk-play", "-i", "message", "-d", "weechat"]
+    return []
+
+
 def detect_sound_system():
     """Select an installed audio player without executing detection commands."""
-    for program in ("paplay", "aplay", "canberra-gtk-play"):
+    for program in AUDIO_PLAYERS:
         if find_program(program):
             return program
     return None
@@ -507,6 +670,8 @@ def sound_file_command(value):
         ("ffplay", ["-nodisp", "-autoexit", "-loglevel", "quiet"]),
         ("paplay", []), ("aplay", []), ("canberra-gtk-play", ["-f"]),
     ):
+        if player == "aplay" and Path(filename).suffix.lower() != ".wav":
+            continue
         if find_program(player):
             return [player, *flags, filename]
     return []
@@ -538,18 +703,7 @@ def get_sound_command(event_type=""):
     if arguments:
         return arguments
 
-    system = detect_sound_system()
-    if system == "paplay":
-        sound_file = "/usr/share/sounds/freedesktop/stereo/message.oga"
-        if not os.path.isfile(sound_file):
-            sound_file = "/usr/share/sounds/freedesktop/stereo/complete.oga"
-        return [system, sound_file]
-    if system == "aplay":
-        sound_file = "/usr/share/sounds/alsa/Noise.wav"
-        return [system, sound_file if os.path.isfile(sound_file) else "/dev/null"]
-    if system == "canberra-gtk-play":
-        return [system, "-i", "message", "-d", "weechat"]
-    return []
+    return default_sound_command()
 
 
 def notification_timeout():
@@ -841,8 +995,10 @@ def query_focus(batch):
         )
 
     def selected(code, output):
+        global focus_retry_after
         window = active_window(output) if code == 0 else None
         if window is None:
+            focus_retry_after = time.monotonic() + 60
             finish_focus(batch, False)
             return
         batch["id"] = window
@@ -864,10 +1020,10 @@ def notify_event(server, sender, event_type, title, message, urgency="normal"):
         return
     message = private_body(message, sender, event_type)
     event = ((server, sender.lower(), event_type), title, message, urgency, sender)
-    session = os.environ.get("XDG_SESSION_TYPE", "").lower()
-    if (not smart_enabled("focus.suppress") or not os.environ.get("DISPLAY")
-            or session not in ("", "x11") or os.environ.get("WAYLAND_DISPLAY")
-            or not find_program("xprop")):
+    capability, _ = focus_capability()
+    if (not smart_enabled("focus.suppress")
+            or capability != "Unverified"
+            or time.monotonic() < focus_retry_after):
         release_notification(event)
         return
     if focus_pending is not None:
@@ -1492,6 +1648,10 @@ def cmd_alert(data, buffer, args):
     args_parts = args.split(" ", 2)
     cmd = args_parts[0].lower()
     
+    if cmd == "doctor":
+        display_doctor()
+        return weechat.WEECHAT_RC_OK
+
     if cmd == "config":
         display_configuration(buffer)
         return weechat.WEECHAT_RC_OK
@@ -1682,7 +1842,7 @@ def init_plugin():
     weechat.hook_command(
         "alert",
         "Surtr Alert - IRC notifications",
-        "[help|config|on|off|debug|method|sound|soundfile|friend|ignore|channel|test|dnd|privacy]",
+        "[help|config|doctor|on|off|debug|method|sound|soundfile|friend|ignore|channel|test|dnd|privacy]",
         command_help(),
         "",
         "cmd_alert",
@@ -1696,6 +1856,7 @@ def init_plugin():
     ui_message("✓ Successfully loaded", "green")
     ui_message(f"🔊 Audio player: {sound_system or 'None detected'}")
     ui_message("📖 Commands: /alert help")
+    ui_message("🩺 Diagnostics: /alert doctor")
     ui_message(ui_separator())
     if sound_system:
         debug_log(f"Audio player detected: {sound_system}")

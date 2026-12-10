@@ -10,7 +10,8 @@ import pytest
 
 
 @pytest.fixture
-def delivery(monkeypatch):
+def delivery(monkeypatch, tmp_path):
+    monkeypatch.delenv("WT_SESSION", raising=False)
     api = Mock()
     api.color.return_value = ""
     api.WEECHAT_RC_OK = 0
@@ -28,6 +29,16 @@ def delivery(monkeypatch):
     which = Mock(side_effect=lambda name:
                  f"/usr/bin/{name}" if name in available else None)
     monkeypatch.setattr(module.shutil, "which", which)
+    # Deterministic readable defaults, independent of the host's sound themes.
+    sound_root = tmp_path / "share"
+    stereo = sound_root / "sounds" / "freedesktop" / "stereo"
+    stereo.mkdir(parents=True)
+    (stereo / "message.oga").write_bytes(b"audio placeholder")
+    (stereo / "message.wav").write_bytes(b"audio placeholder")
+    original_expanduser = module.os.path.expanduser
+    monkeypatch.setattr(module.os.path, "expanduser", lambda value:
+                        str(sound_root) if value == "~/.local/share"
+                        else original_expanduser(value))
     jobs = []
 
     def register(command, options, timeout, callback, data):
