@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/SrMetus/surtr-alert/actions/workflows/ci.yml/badge.svg)](https://github.com/SrMetus/surtr-alert/actions/workflows/ci.yml)
 
-Surtr Alert **3.0.0** is a lightweight Linux notification plugin for WeeChat.
+Surtr Alert **3.0.1** is a lightweight Linux notification plugin for WeeChat.
 A single Python file connects IRC activity to desktop notifications, terminal
 messages, local logs and optional sounds, using native WeeChat APIs and no
 third-party Python runtime dependencies.
@@ -224,6 +224,6 @@ reproduction steps and relevant versions without private IRC content. Follow
 [AGENTS.md](AGENTS.md), keep changes focused and include regression tests for bugs.
 Maintainers run validation with uv.
 
-Copyright © 2026 Sebastian Gaggero. Licensed under the [MIT License](LICENSE).
+Copyright © 2026 SrMetus. Licensed under the [MIT License](LICENSE).
 See [CHANGELOG.md](CHANGELOG.md) and [v3.0.0 release notes](RELEASE_NOTES.md).
 Surtr Alert is not claimed to be accepted into the official WeeChat script repository.

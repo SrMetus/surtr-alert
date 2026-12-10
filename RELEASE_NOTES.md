@@ -68,8 +68,8 @@ heuristic. See [compatibility](https://github.com/SrMetus/surtr-alert/blob/main/
 
 No acceptance into the official WeeChat script repository is claimed.
 The existing MIT license is unchanged. The script header now uses the recorded
-copyright holder and SPDX identifiers; an author email is still missing.
-Before a future submission, the maintainer must supply that email, confirm name
+copyright holder and SPDX identifiers; the author contact email was added in v3.0.1.
+Before a future submission, the maintainer must confirm name
 uniqueness across languages and pending scripts, check for duplicate functionality,
 and run the required upstream script linter with a 100/100 result. Submission
 format and manual upstream review also remain pending. See the

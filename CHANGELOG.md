@@ -1,7 +1,20 @@
 # Changelog
 
-This changelog records the documented changes for Surtr Alert 3.0.0 relative
-to the 2.1 baseline. No release date is assigned during release preparation.
+This changelog records notable changes to Surtr Alert. No release date is assigned during release preparation.
+
+## 3.0.1
+
+### Changed
+
+- Standardized public author metadata as SrMetus.
+- Added the public maintainer contact email.
+- Updated copyright attribution while retaining the MIT license.
+
+### Validation
+
+- 350 automated tests passed locally.
+- Official WeeChat script lint score: 100/100.
+- No functional changes.
 
 ## 3.0.0
 
